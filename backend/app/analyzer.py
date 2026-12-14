@@ -10,7 +10,7 @@ import inspect
 import logging
 from collections.abc import Callable
 
-from . import analysis_cache, llm_client, redaction
+from . import analysis_cache, copilot_client, llm_client, redaction
 from .job_registry import Job
 from .knowledge.acronym_glossary import AcronymGlossaryContext
 from .knowledge.models import KnowledgeContext
@@ -204,11 +204,14 @@ def _analyze_unit(
         existing = job.signature_cache.get(sig)
         cached_analysis = _coerce_cached_analysis(existing) if existing is not None else None
         if not cached_analysis or cached_analysis.playbook_id != playbook.playbook_id:
+            pb_root, _ = copilot_client.sanitize_llm_text(playbook.root_cause or "")
+            pb_action, _ = copilot_client.sanitize_llm_text(playbook.corrective_action or "")
             cached_analysis = AnalysisResult(
-                root_cause=playbook.root_cause or _insufficient_root_cause(rec.error_code, err_msg),
-                suggested_solution=playbook.corrective_action or _insufficient_solution(),
+                root_cause=pb_root or _insufficient_root_cause(rec.error_code, err_msg),
+                suggested_solution=pb_action or _insufficient_solution(),
                 source="playbook",
                 playbook_id=playbook.playbook_id,
+                playbook_approved_by=getattr(playbook, "approved_by", None),
             )
         job.signature_cache[sig] = cached_analysis
         rec.analysis_cache_key = None
@@ -263,15 +266,27 @@ def _analyze_unit(
         return rec.analysis_source
 
     if not force:
-        cached_entry = _cache.get(cache_key)
+        cached_entry = _cache_get(
+            _cache,
+            cache_key,
+            requester_id=getattr(job, "owner_id", None) or None,
+            expected_knowledge_hash=knowledge.knowledge_hash if knowledge else None,
+        )
         if cached_entry:
             root = str(cached_entry.get("root_cause") or "").strip() or _insufficient_root_cause(rec.error_code, err_msg)
             solution = str(cached_entry.get("suggested_solution") or "").strip() or _insufficient_solution()
             root, solution = _apply_exact_knowledge_fallback(rec, knowledge, root, solution)
+            model_ident = cached_entry.get("model_identity") if isinstance(cached_entry.get("model_identity"), dict) else {}
+            cached_model = _cache_text(
+                model_ident.get("reasoning_model")
+                or model_ident.get("mini_model")
+                or cached_entry.get("analysis_model")
+            )
             cached_analysis = AnalysisResult(
                 root_cause=root,
                 suggested_solution=solution,
                 source="local-cache",
+                analysis_model=cached_model,
                 confidence=_cache_confidence(cached_entry.get("confidence")),
                 root_cause_category=_cache_text(cached_entry.get("root_cause_category")),
                 evidence_summary=_cache_text(cached_entry.get("evidence_summary")),
@@ -311,10 +326,16 @@ def _analyze_unit(
     root, solution, source = analysis_result.as_tuple()
     root, solution = _apply_exact_knowledge_fallback(rec, knowledge, root, solution)
     job.llm_metrics.merge(analysis_result.metrics)
+    resolved_model = (
+        analysis_result.analysis_model
+        or analysis_result.metrics.reasoning.model
+        or analysis_result.metrics.mini.model
+    )
     cached_analysis = analysis_result.without_metrics().model_copy(
         update={
             "root_cause": root,
             "suggested_solution": solution,
+            "analysis_model": resolved_model,
             "analysis_origin_unit_id": rec.unit_id,
         }
     )
@@ -373,6 +394,13 @@ def _retrieve_knowledge(
     rec.knowledge_hash = knowledge.knowledge_hash or None
     rec.knowledge_match_status = knowledge.match_status
     rec.knowledge_section_ids = list(knowledge.matched_section_ids)
+    rec.knowledge_doc_ids = list(
+        dict.fromkeys(
+            m.doc_id
+            for m in knowledge.matches
+            if m.doc_id and m.section_id in knowledge.matched_section_ids
+        )
+    )
     rec.knowledge_categories = list(knowledge.matched_categories)
     return knowledge
 
@@ -448,6 +476,25 @@ def _record_glossary_unknowns(
         log.exception("Recording unknown acronyms failed for unit %s.", rec.unit_id)
 
 
+def _cache_get(
+    cache: object,
+    cache_key: str,
+    *,
+    requester_id: str | None = None,
+    expected_knowledge_hash: str | None = None,
+) -> dict | None:
+    """Call ``cache.get`` with governance kwargs when supported by the adapter."""
+    get_fn = getattr(cache, "get")
+    try:
+        return get_fn(
+            cache_key,
+            requester_id=requester_id,
+            expected_knowledge_hash=expected_knowledge_hash,
+        )
+    except TypeError:
+        return get_fn(cache_key)
+
+
 def _compose_knowledge_prompt(
     knowledge: KnowledgeContext | None, glossary: AcronymGlossaryContext | None
 ) -> str | None:
@@ -458,7 +505,7 @@ def _compose_knowledge_prompt(
     if glossary is not None and glossary.trusted_text:
         parts.append(glossary.trusted_text)
     if knowledge is not None and knowledge.context_text:
-        parts.append(knowledge.context_text)
+        parts.append(copilot_client.neutralize_grounding_markers(knowledge.context_text))
     if glossary is not None and glossary.unknown_text:
         parts.append(glossary.unknown_text)
     return "\n\n".join(parts) if parts else None
@@ -521,9 +568,11 @@ def _apply_analysis_to_record(
     record.root_cause = analysis.root_cause
     record.suggested_solution = analysis.suggested_solution
     record.analysis_source = source or analysis.source
+    record.analysis_model = analysis.analysis_model
     record.evidence_consumed = evidence_consumed
     record.analysis_origin_unit_id = analysis.analysis_origin_unit_id
     record.playbook_id = analysis.playbook_id
+    record.playbook_approved_by = analysis.playbook_approved_by
     record.confidence = analysis.confidence
     record.root_cause_category = analysis.root_cause_category
     record.evidence_summary = analysis.evidence_summary
@@ -584,7 +633,9 @@ def _apply_exact_knowledge_fallback(
         f"Product knowledge has an exact {match.category} match for {rec.product_code or 'this product'}: "
         f"{symptom}."
     )
-    return rooted, action
+    clean_root, _ = copilot_client.sanitize_llm_text(rooted)
+    clean_action, _ = copilot_client.sanitize_llm_text(action)
+    return clean_root or root, clean_action or solution
 
 
 def _analysis_needs_knowledge_fallback(rec: UnitRecord, root: str, solution: str) -> bool:

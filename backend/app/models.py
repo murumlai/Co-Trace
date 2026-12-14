@@ -85,7 +85,9 @@ class UnitRecord(BaseModel):
     analysis_source: Optional[str] = None  # "llm" | "stub" | "cached" | "local-cache" | "playbook"
     analysis_context_source: Optional[str] = None  # "debug_excerpt" | "ftrunner_snippet" | "error_message"
     analysis_cache_key: Optional[str] = None
+    analysis_model: Optional[str] = None
     playbook_id: Optional[str] = None
+    playbook_approved_by: Optional[str] = None
     confidence: Optional[float] = None
     root_cause_category: Optional[str] = None
     evidence_summary: Optional[str] = None
@@ -99,6 +101,7 @@ class UnitRecord(BaseModel):
     knowledge_hash: Optional[str] = None
     knowledge_match_status: Optional[str] = None
     knowledge_section_ids: list[str] = Field(default_factory=list)
+    knowledge_doc_ids: list[str] = Field(default_factory=list)
     knowledge_categories: list[str] = Field(default_factory=list)
 
     # Acronym-glossary metadata (populated during failure analysis)
@@ -244,7 +247,9 @@ class AnalysisResult(BaseModel):
     root_cause: str
     suggested_solution: str
     source: str
+    analysis_model: Optional[str] = None
     playbook_id: Optional[str] = None
+    playbook_approved_by: Optional[str] = None
     confidence: Optional[float] = None
     root_cause_category: Optional[str] = None
     evidence_summary: Optional[str] = None
@@ -439,3 +444,11 @@ class AcronymUpsertRequest(BaseModel):
     product_code: Optional[str] = None
     status: Literal["approved", "needs_review", "rejected"] = "approved"
     notes: Optional[str] = None
+
+
+class AcronymRollbackRequest(BaseModel):
+    """Rollback a glossary entry to a previous recorded revision."""
+
+    acronym: str
+    product_code: Optional[str] = None
+    version: int = Field(ge=1)

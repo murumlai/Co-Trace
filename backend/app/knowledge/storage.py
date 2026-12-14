@@ -19,6 +19,7 @@ import tempfile
 from typing import Any
 
 from ..config import settings
+from .integrity import GroundingIntegrityVerifier, resolve_integrity_verifier
 from .models import (
     KnowledgeIndex,
     KnowledgeManifest,
@@ -37,10 +38,30 @@ class KnowledgeStore:
         manifest_path: str | None = None,
         index_path: str | None = None,
         sections_path: str | None = None,
+        *,
+        integrity_verifier: GroundingIntegrityVerifier | None = None,
     ) -> None:
         self.manifest_path = manifest_path or settings.PRODUCT_KNOWLEDGE_MANIFEST_FILE
         self.index_path = index_path or settings.PRODUCT_KNOWLEDGE_INDEX_FILE
         self.sections_path = sections_path or settings.PRODUCT_KNOWLEDGE_SECTIONS_FILE
+        self._verifier: GroundingIntegrityVerifier = resolve_integrity_verifier(
+            self.manifest_path, integrity_verifier
+        )
+
+    @property
+    def integrity_verifier(self) -> GroundingIntegrityVerifier:
+        return self._verifier
+
+    def verify_integrity(self) -> bool:
+        """Verify HMAC integrity of all existing knowledge-pack artifacts."""
+        results = self._verifier.verify_all(
+            {
+                "product_knowledge.json": self.manifest_path,
+                "product_knowledge_index.json": self.index_path,
+                "product_knowledge_sections.jsonl": self.sections_path,
+            }
+        )
+        return all(results.values())
 
     # --- write ---------------------------------------------------------------
 
@@ -64,6 +85,9 @@ class KnowledgeStore:
         self._atomic_write_text(
             self.manifest_path, manifest.model_dump_json(exclude_none=True)
         )
+        self._verifier.sign_artifact(self.sections_path, key="product_knowledge_sections.jsonl")
+        self._verifier.sign_artifact(self.index_path, key="product_knowledge_index.json")
+        self._verifier.sign_artifact(self.manifest_path, key="product_knowledge.json")
         log.info(
             "Wrote product-knowledge pack: %s sections, %s products.",
             len(sections),
@@ -114,6 +138,8 @@ class KnowledgeStore:
         return os.path.exists(self.manifest_path) and os.path.exists(self.index_path)
 
     def load_manifest(self) -> KnowledgeManifest | None:
+        if not self._verifier.verify_artifact(self.manifest_path, key="product_knowledge.json"):
+            return None
         data = self._load_json(self.manifest_path)
         if data is None:
             return None
@@ -124,6 +150,8 @@ class KnowledgeStore:
             return None
 
     def load_index(self) -> KnowledgeIndex | None:
+        if not self._verifier.verify_artifact(self.index_path, key="product_knowledge_index.json"):
+            return None
         data = self._load_json(self.index_path)
         if data is None:
             return None
@@ -136,6 +164,8 @@ class KnowledgeStore:
     def read_section(self, entry: SectionIndexEntry) -> KnowledgeSection | None:
         """Read a single curated section using its recorded byte span."""
         if entry.byte_length <= 0:
+            return None
+        if not self._verifier.verify_artifact(self.sections_path, key="product_knowledge_sections.jsonl"):
             return None
         try:
             with open(self.sections_path, "rb") as fh:
@@ -154,6 +184,8 @@ class KnowledgeStore:
         """Read every curated section (admin/preview use, not hot-path)."""
         if not os.path.exists(self.sections_path):
             return []
+        if not self._verifier.verify_artifact(self.sections_path, key="product_knowledge_sections.jsonl"):
+            return []
         out: list[KnowledgeSection] = []
         with open(self.sections_path, encoding="utf-8") as fh:
             for line in fh:
@@ -167,12 +199,20 @@ class KnowledgeStore:
         return out
 
     def delete_pack(self) -> None:
-        for path in (self.manifest_path, self.index_path, self.sections_path):
+        for key, path in (
+            ("product_knowledge.json", self.manifest_path),
+            ("product_knowledge_index.json", self.index_path),
+            ("product_knowledge_sections.jsonl", self.sections_path),
+        ):
             try:
                 if os.path.exists(path):
                     os.remove(path)
             except OSError:
                 log.exception("Could not delete knowledge artifact %s.", path)
+            try:
+                self._verifier.remove_artifact(path, key=key)
+            except Exception:  # noqa: BLE001
+                log.exception("Could not remove integrity record for %s.", key)
 
     @staticmethod
     def _load_json(path: str) -> dict[str, Any] | None:

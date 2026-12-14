@@ -13,9 +13,14 @@ from app.knowledge.acronym_glossary import (
     AcronymGlossaryStore,
     extract_acronyms,
 )
-from app.knowledge.models import KnowledgeContext
+from app.knowledge.models import (
+    KnowledgeContext,
+    MakerCheckerViolationError,
+    RevisionNotFoundError,
+)
 from app.models import UnitRecord
 from app import copilot_client
+import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -24,6 +29,31 @@ from app import copilot_client
 
 def _store(tmp_path) -> AcronymGlossaryStore:
     return AcronymGlossaryStore(path=str(tmp_path / "product_acronyms.json"))
+
+
+def _approve_acronym(
+    store: AcronymGlossaryStore,
+    *,
+    acronym: str,
+    definition: str,
+    product_code: str | None = None,
+    author: str = "maker",
+    reviewer: str = "checker",
+) -> AcronymGlossaryEntry:
+    store.upsert_entry(
+        acronym=acronym,
+        definition=definition,
+        product_code=product_code,
+        status="needs_review",
+        actor=author,
+    )
+    return store.upsert_entry(
+        acronym=acronym,
+        definition=definition,
+        product_code=product_code,
+        status="approved",
+        actor=reviewer,
+    )
 
 
 def _fail_rec(unit_id: str = "u1", **kwargs) -> UnitRecord:
@@ -101,9 +131,8 @@ class TestExtraction:
 class TestStore:
     def test_upsert_and_persist_roundtrip(self, tmp_path):
         store = _store(tmp_path)
-        store.upsert_entry(
-            acronym="pan", definition="Board assembly", product_code="M79060-001",
-            status="approved",
+        _approve_acronym(
+            store, acronym="pan", definition="Board assembly", product_code="M79060-001",
         )
         # A fresh store reads the same file (persistence + coercion of "pan").
         reread = _store(tmp_path)
@@ -112,11 +141,15 @@ class TestStore:
         assert entries[0].acronym == "PAN"
         assert entries[0].definition == "Board assembly"
         assert entries[0].status == "approved"
+        assert entries[0].created_by == "maker"
+        assert entries[0].approved_by == "checker"
+        assert entries[0].version == 2
+        assert len(entries[0].history) == 1
 
     def test_upsert_is_unique_by_acronym_across_products(self, tmp_path):
         store = _store(tmp_path)
-        store.upsert_entry(acronym="PAN", definition="Global PAN", product_code=None, status="approved")
-        store.upsert_entry(acronym="PAN", definition="Product PAN", product_code="M79060-001", status="approved")
+        _approve_acronym(store, acronym="PAN", definition="Global PAN", product_code=None)
+        _approve_acronym(store, acronym="PAN", definition="Product PAN", product_code="M79060-001")
         # One entry per acronym regardless of product scope.
         entries = store.list_entries()
         assert [e.acronym for e in entries] == ["PAN"]
@@ -126,7 +159,7 @@ class TestStore:
 
     def test_global_used_when_no_product_specific(self, tmp_path):
         store = _store(tmp_path)
-        store.upsert_entry(acronym="AIC", definition="Add-In Card", product_code=None, status="approved")
+        _approve_acronym(store, acronym="AIC", definition="Add-In Card", product_code=None)
         service = AcronymGlossaryService(store)
         ctx = service.glossary_for(_fail_rec(error_message="AIC not seated"))
         assert "AIC = Add-In Card" in ctx.trusted_text
@@ -135,7 +168,7 @@ class TestStore:
     def test_pending_entries_are_not_authoritative(self, tmp_path):
         store = _store(tmp_path)
         store.upsert_entry(acronym="XYZ", definition="Should not be used", product_code="M79060-001",
-                           status="needs_review")
+                           status="needs_review", actor="maker")
         service = AcronymGlossaryService(store)
         ctx = service.glossary_for(_fail_rec(error_message="XYZ tripped"))
         assert "Should not be used" not in ctx.trusted_text
@@ -143,7 +176,7 @@ class TestStore:
 
     def test_rejected_entries_excluded_and_not_rerecorded(self, tmp_path):
         store = _store(tmp_path)
-        store.upsert_entry(acronym="WW", definition=None, product_code=None, status="rejected")
+        store.upsert_entry(acronym="WW", definition=None, product_code=None, status="rejected", actor="maker")
         service = AcronymGlossaryService(store)
         ctx = service.glossary_for(_fail_rec(error_message="WW tag seen"))
         assert "WW" not in ctx.unknown_acronyms
@@ -153,12 +186,81 @@ class TestStore:
 
     def test_set_status_and_delete(self, tmp_path):
         store = _store(tmp_path)
-        store.upsert_entry(acronym="ABC", definition=None, product_code="P1", status="needs_review")
-        updated = store.set_status("ABC", "P1", "approved", definition="A Big Component")
+        store.upsert_entry(acronym="ABC", definition="A Big Component", product_code="P1",
+                           status="needs_review", actor="maker")
+        updated = store.set_status("ABC", "P1", "approved", actor="checker")
         assert updated is not None and updated.status == "approved"
         assert updated.definition == "A Big Component"
+        assert updated.approved_by == "checker"
         assert store.delete_entry("ABC", "P1") is True
         assert store.list_entries() == []
+
+    def test_maker_checker_blocks_self_approval(self, tmp_path):
+        store = _store(tmp_path)
+        # Direct create as approved rejected.
+        with pytest.raises(MakerCheckerViolationError):
+            store.upsert_entry(
+                acronym="DUT", definition="Device Under Test", product_code="P1",
+                status="approved", actor="alice",
+            )
+        # Creator cannot approve own proposal.
+        store.upsert_entry(
+            acronym="DUT", definition="Device Under Test", product_code="P1",
+            status="needs_review", actor="alice",
+        )
+        with pytest.raises(MakerCheckerViolationError):
+            store.upsert_entry(
+                acronym="DUT", definition="Device Under Test", product_code="P1",
+                status="approved", actor="ALICE",
+            )
+        # Editor cannot edit and approve in one call.
+        with pytest.raises(MakerCheckerViolationError):
+            store.upsert_entry(
+                acronym="DUT", definition="Device Under Test v2", product_code="P1",
+                status="approved", actor="bob",
+            )
+        # Editor updates proposal -> neither creator nor editor may approve.
+        store.upsert_entry(
+            acronym="DUT", definition="Device Under Test v2", product_code="P1",
+            status="needs_review", actor="bob",
+        )
+        with pytest.raises(MakerCheckerViolationError):
+            store.set_status("DUT", "P1", "approved", actor="alice")
+        with pytest.raises(MakerCheckerViolationError):
+            store.set_status("DUT", "P1", "approved", actor="bob")
+        # Independent third reviewer approves.
+        approved = store.set_status("DUT", "P1", "approved", actor="charlie")
+        assert approved is not None
+        assert approved.status == "approved"
+        assert approved.created_by == "alice"
+        assert approved.updated_by == "bob"
+        assert approved.approved_by == "charlie"
+        assert approved.approved_at is not None
+
+    def test_revision_history_and_rollback(self, tmp_path):
+        store = _store(tmp_path)
+        store.upsert_entry(
+            acronym="VRM", definition="Voltage Regulator Module", product_code="P1",
+            status="needs_review", actor="alice",
+        )
+        store.upsert_entry(
+            acronym="VRM", definition="Voltage Regulator Module", product_code="P1",
+            status="approved", actor="bob",
+        )
+        store.upsert_entry(
+            acronym="VRM", definition="Wrong Expansion", product_code="P1",
+            status="needs_review", actor="charlie",
+        )
+        rolled = store.rollback_entry("VRM", "P1", 1, actor="dana")
+        assert rolled is not None
+        assert rolled.definition == "Voltage Regulator Module"
+        assert rolled.status == "needs_review"
+        assert rolled.approved_by is None
+        assert rolled.updated_by == "dana"
+        assert rolled.version == 4
+        assert [rev.version for rev in rolled.history] == [1, 2, 3]
+        with pytest.raises(RevisionNotFoundError):
+            store.rollback_entry("VRM", "P1", 99, actor="dana")
 
     def test_duplicates_collapsed_on_load(self, tmp_path):
         import json
@@ -314,8 +416,9 @@ class TestAnalyzerGlossaryIntegration:
             return "root", "solution", "stub"
 
         store = _store(tmp_path)
-        store.upsert_entry(acronym="PAN", definition="Board assembly",
-                           product_code="M79060-001", status="approved")
+        _approve_acronym(
+            store, acronym="PAN", definition="Board assembly", product_code="M79060-001",
+        )
         service = AcronymGlossaryService(store)
         job = _job([_fail_rec(error_message="PAN and QRS both tripped")])
         analyze_job(job, analyze_failure=analyze, cache=NoopCache(),

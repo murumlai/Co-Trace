@@ -60,10 +60,17 @@ from .dependencies import (
     get_registry,
 )
 from .knowledge import parsing
-from .knowledge.models import PlaybookCreateRequest, PlaybookUpdateRequest
+from .knowledge.integrity import verify_all_grounding_artifacts
+from .knowledge.models import (
+    MakerCheckerViolationError,
+    PlaybookCreateRequest,
+    PlaybookRollbackRequest,
+    PlaybookUpdateRequest,
+    RevisionNotFoundError,
+)
 from .knowledge.summarizer import ProductKnowledgeError, is_llm_backend_available
 from .logging_config import setup_backend_logging, write_frontend_log
-from .models import AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
+from .models import AcronymRollbackRequest, AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
 from .investigation_action_store import ActionNotFound, ActionStoreUnavailable, ActionVersionConflict
 from .redaction import redact
 from .record_views import build_debug_packet, group_units_by_serial
@@ -78,6 +85,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     from . import copilot_client  # noqa: PLC0415
 
     settings.validate_enterprise_only()
+    verify_all_grounding_artifacts(raise_on_failure=(settings.ENVIRONMENT == "production"))
     log.info(
         "Backend started. Provider: %s. Debug: %s. Work dir: %s. Copilot auth mode: %s. Copilot token configured: %s. Copilot CLI configured: %s.",
         settings.LLM_PROVIDER,
@@ -1050,6 +1058,35 @@ def list_analysis_cache(
     return {"entries": cache.list_entries(actor_is_admin=user.is_admin)}
 
 
+@app.delete("/api/cache/analysis")
+def purge_analysis_cache_by_product(
+    product: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
+    product_code = (product or "").strip()
+    if not product_code:
+        raise HTTPException(400, "product query parameter is required")
+    purged = cache.purge_by_product(
+        product_code,
+        actor_is_admin=user.is_admin,
+        actor_is_curator=user.has_role(ROLE_CURATOR),
+    )
+    _audit(
+        request,
+        user,
+        action="cache.product_purge",
+        resource_type="analysis_cache",
+        resource_id=product_code,
+        metadata={"product_code": product_code, "purged_count": purged},
+    )
+    return {
+        "product": product_code,
+        "purged": purged,
+    }
+
+
 @app.delete("/api/cache/analysis/{cache_key}")
 def clear_analysis_cache(
     cache_key: str,
@@ -1215,7 +1252,19 @@ def create_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.create(uuid.uuid4().hex, req, owner=user.login)
+    try:
+        entry = store.create(uuid.uuid4().hex, req, owner=user.login)
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="playbook.create",
+            resource_type="playbook",
+            resource_id="",
+            outcome="denied",
+            metadata={"product_code": req.product_code, "review_status": req.review_status, "reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
     dumped = entry.model_dump()
     _audit(
         request,
@@ -1223,7 +1272,7 @@ def create_playbook(
         action="playbook.create",
         resource_type="playbook",
         resource_id=str(dumped.get("playbook_id") or ""),
-        metadata={"product_code": req.product_code, "review_status": req.review_status},
+        metadata={"product_code": req.product_code, "review_status": req.review_status, "version": dumped.get("version")},
     )
     return dumped
 
@@ -1236,15 +1285,57 @@ def update_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.update(playbook_id, req)
+    try:
+        entry = store.update(playbook_id, req, actor=user.login)
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="playbook.approve" if req.review_status == "reviewed" else "playbook.update",
+            resource_type="playbook",
+            resource_id=playbook_id,
+            outcome="denied",
+            metadata={"reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
     if entry is None:
         raise HTTPException(404, "Playbook not found")
     _audit(
         request,
         user,
-        action="playbook.update",
+        action="playbook.approve" if req.review_status == "reviewed" else "playbook.update",
         resource_type="playbook",
         resource_id=playbook_id,
+        metadata={
+            "review_status": entry.review_status,
+            "version": entry.version,
+            "approved_by": entry.approved_by,
+        },
+    )
+    return entry.model_dump()
+
+
+@app.post("/api/knowledge/playbooks/{playbook_id}/rollback")
+def rollback_playbook(
+    playbook_id: str,
+    req: PlaybookRollbackRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
+    try:
+        entry = store.rollback(playbook_id, req.version, actor=user.login)
+    except RevisionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Playbook not found")
+    _audit(
+        request,
+        user,
+        action="playbook.rollback",
+        resource_type="playbook",
+        resource_id=playbook_id,
+        metadata={"target_version": req.version, "version": entry.version, "review_status": entry.review_status},
     )
     return entry.model_dump()
 
@@ -1256,7 +1347,7 @@ def retire_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.retire(playbook_id)
+    entry = store.retire(playbook_id, actor=user.login)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
     _audit(
@@ -1265,6 +1356,7 @@ def retire_playbook(
         action="playbook.retire",
         resource_type="playbook",
         resource_id=playbook_id,
+        metadata={"version": entry.version},
     )
     return entry.model_dump()
 
@@ -1296,22 +1388,69 @@ def upsert_acronym(
         raise HTTPException(400, "acronym is required")
     if req.status == "approved" and not (req.definition or "").strip():
         raise HTTPException(400, "definition is required to approve an acronym")
-    entry = store.upsert_entry(
-        acronym=acronym,
-        definition=req.definition,
-        product_code=req.product_code,
-        status=req.status,
-        notes=req.notes,
-        source="manual",
-    )
+    try:
+        entry = store.upsert_entry(
+            acronym=acronym,
+            definition=req.definition,
+            product_code=req.product_code,
+            status=req.status,
+            notes=req.notes,
+            source="manual",
+            actor=user.login,
+        )
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="acronym.approve" if req.status == "approved" else "acronym.upsert",
+            resource_type="acronym",
+            resource_id=acronym.upper(),
+            outcome="denied",
+            metadata={"product_code": req.product_code, "status": req.status, "reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     log.info("Acronym glossary upsert: %s (%s) -> %s.", entry.acronym, entry.product_code or "global", entry.status)
     _audit(
         request,
         user,
-        action="acronym.upsert",
+        action="acronym.approve" if entry.status == "approved" else "acronym.upsert",
         resource_type="acronym",
         resource_id=entry.acronym,
-        metadata={"product_code": entry.product_code, "status": entry.status},
+        metadata={
+            "product_code": entry.product_code,
+            "status": entry.status,
+            "version": entry.version,
+            "approved_by": entry.approved_by,
+        },
+    )
+    return entry.model_dump()
+
+
+@app.post("/api/knowledge/acronyms/rollback")
+def rollback_acronym(
+    req: AcronymRollbackRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
+    acronym = (req.acronym or "").strip()
+    if not acronym:
+        raise HTTPException(400, "acronym is required")
+    try:
+        entry = store.rollback_entry(acronym, req.product_code, req.version, actor=user.login)
+    except RevisionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Acronym not found")
+    _audit(
+        request,
+        user,
+        action="acronym.rollback",
+        resource_type="acronym",
+        resource_id=entry.acronym,
+        metadata={"target_version": req.version, "version": entry.version, "status": entry.status},
     )
     return entry.model_dump()
 
@@ -1372,7 +1511,14 @@ async def knowledge_upload(
                 "message": f"Kept existing {existing['filename']}; knowledge already exists.",
             }
         job = _create_knowledge_job("upload", existing["filename"])
-        background.add_task(_run_uploaded_document_knowledge_job, job["job_id"], ingestion, retriever, dest)
+        background.add_task(
+            _run_uploaded_document_knowledge_job,
+            job["job_id"],
+            ingestion,
+            retriever,
+            dest,
+            user.login,
+        )
         return {
             "filename": existing["filename"],
             "job_id": job["job_id"],
@@ -1397,7 +1543,14 @@ async def knowledge_upload(
         raise HTTPException(400, f"Could not store document: {exc}") from exc
     log.info("Product doc uploaded: %s (%s bytes).", os.path.basename(dest), size)
     job = _create_knowledge_job("upload", os.path.basename(dest))
-    background.add_task(_run_uploaded_document_knowledge_job, job["job_id"], ingestion, retriever, dest)
+    background.add_task(
+        _run_uploaded_document_knowledge_job,
+        job["job_id"],
+        ingestion,
+        retriever,
+        dest,
+        user.login,
+    )
     _audit(
         request,
         user,
@@ -1432,7 +1585,7 @@ def knowledge_rebuild(
     ingestion: Any = Depends(get_knowledge_ingestion),
     retriever: Any = Depends(get_knowledge_retriever),
 ) -> dict:
-    manifest = _rebuild_knowledge(ingestion, retriever)
+    manifest = _rebuild_knowledge(ingestion, retriever, triggered_by=user.login)
     _audit(request, user, action="knowledge.rebuild", resource_type="knowledge_pack", resource_id="pack")
     return {"manifest": manifest}
 
@@ -1498,9 +1651,17 @@ def knowledge_delete_pack(
     return {"ok": True}
 
 
-def _rebuild_knowledge(ingestion: Any, retriever: Any) -> dict | None:
+def _rebuild_knowledge(
+    ingestion: Any,
+    retriever: Any,
+    *,
+    triggered_by: str | None = None,
+) -> dict | None:
     try:
-        manifest = ingestion.rebuild()
+        try:
+            manifest = ingestion.rebuild(triggered_by=triggered_by)
+        except TypeError:
+            manifest = ingestion.rebuild()
     except ProductKnowledgeError as exc:
         raise HTTPException(503, str(exc)) from exc
     retriever.invalidate()
@@ -1512,12 +1673,22 @@ def _build_uploaded_document_knowledge(
     retriever: Any,
     path: str,
     progress: Any | None = None,
+    uploaded_by: str | None = None,
 ) -> dict | None:
     source_dirs = [*settings.PRODUCT_KNOWLEDGE_SOURCE_DIRS, settings.PRODUCT_KNOWLEDGE_DOCS_DIR]
     docs = parsing.scan_source_documents(source_dirs=source_dirs)
     try:
         if hasattr(ingestion, "build"):
-            manifest = ingestion.build(docs, progress=progress)
+            try:
+                manifest = ingestion.build(
+                    docs,
+                    progress=progress,
+                    uploaded_by=uploaded_by,
+                    source_origin="ui_upload",
+                    target_filename=os.path.basename(path),
+                )
+            except TypeError:
+                manifest = ingestion.build(docs, progress=progress)
         else:
             manifest = ingestion.rebuild()
     except ProductKnowledgeError as exc:
@@ -1566,7 +1737,11 @@ def _copy_knowledge_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_uploaded_document_knowledge_job(
-    job_id: str, ingestion: Any, retriever: Any, path: str
+    job_id: str,
+    ingestion: Any,
+    retriever: Any,
+    path: str,
+    uploaded_by: str | None = None,
 ) -> None:
     filename = os.path.basename(path)
     _update_knowledge_job(
@@ -1585,7 +1760,13 @@ def _run_uploaded_document_knowledge_job(
         )
 
     try:
-        manifest = _build_uploaded_document_knowledge(ingestion, retriever, path, progress=progress)
+        manifest = _build_uploaded_document_knowledge(
+            ingestion,
+            retriever,
+            path,
+            progress=progress,
+            uploaded_by=uploaded_by,
+        )
     except Exception as exc:  # noqa: BLE001 - surface ingestion failures through job status
         detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
         log.exception("Knowledge upload job %s failed for %s.", job_id[:8], filename)

@@ -130,3 +130,144 @@ def test_analysis_v4_entry_remains_listable_but_v5_lookup_misses(
     assert old_key != current_key
     assert analysis_cache.get_entry(current_key) is None
     assert analysis_cache.list_entries(actor_is_admin=True)[0]["prompt_version"] == "analysis-v4"
+
+
+def test_cross_user_shared_cache_requires_reviewed_or_high_confidence(isolated_settings):
+    analysis_cache.set_entry(
+        "low-conf-key",
+        root_cause="uncertain root",
+        suggested_solution="verify",
+        source="llm",
+        confidence=0.45,
+        metadata={
+            "created_by": "user-a",
+            "created_by_login": "alice",
+            "created_by_role": "user",
+            "product_code": "P1",
+            "knowledge_hash": "kh-1",
+        },
+    )
+    # Same user can reuse their own low-confidence entry.
+    assert analysis_cache.get_entry("low-conf-key", requester_id="user-a") is not None
+    # Different user is blocked from reusing unreviewed low-confidence entry.
+    assert analysis_cache.get_entry("low-conf-key", requester_id="user-b") is None
+
+    # High-confidence entry (with needs_more_evidence=False) IS eligible for cross-user reuse.
+    analysis_cache.set_entry(
+        "high-conf-key",
+        root_cause="clear root",
+        suggested_solution="replace pin",
+        source="llm",
+        confidence=0.9,
+        needs_more_evidence=False,
+        metadata={
+            "created_by": "user-a",
+            "created_by_login": "alice",
+            "created_by_role": "user",
+            "product_code": "P1",
+            "knowledge_hash": "kh-1",
+        },
+    )
+    assert analysis_cache.get_entry("high-conf-key", requester_id="user-b") is not None
+
+    # Entry flagged needs_more_evidence=True is NOT shared across users even with high confidence.
+    analysis_cache.set_entry(
+        "needs-evidence-key",
+        root_cause="ambiguous root",
+        suggested_solution="gather more logs",
+        source="llm",
+        confidence=0.95,
+        needs_more_evidence=True,
+        metadata={
+            "created_by": "user-a",
+            "created_by_login": "alice",
+            "created_by_role": "user",
+            "product_code": "P1",
+            "knowledge_hash": "kh-1",
+        },
+    )
+    assert analysis_cache.get_entry("needs-evidence-key", requester_id="user-b") is None
+
+    # Explicitly reviewed entry IS eligible for cross-user reuse regardless of confidence.
+    analysis_cache.set_entry(
+        "reviewed-key",
+        root_cause="reviewed root",
+        suggested_solution="reviewed fix",
+        source="llm",
+        confidence=0.3,
+        metadata={
+            "created_by": "user-a",
+            "created_by_login": "alice",
+            "created_by_role": "user",
+            "reviewed": True,
+            "product_code": "P1",
+            "knowledge_hash": "kh-1",
+        },
+    )
+    assert analysis_cache.get_entry("reviewed-key", requester_id="user-b") is not None
+
+    # Knowledge hash mismatch invalidates cache lookup.
+    assert (
+        analysis_cache.get_entry(
+            "high-conf-key",
+            requester_id="user-b",
+            expected_knowledge_hash="kh-2",
+        )
+        is None
+    )
+
+
+def test_curator_bulk_purge_by_product_endpoint(isolated_settings):
+    from fastapi.testclient import TestClient
+
+    from app.auth import ROLE_CURATOR, ROLE_ENGINEER, get_identity_provider
+    from app.auth_providers import EntraOidcIdentityProvider
+    from app.main import app as fastapi_app
+    from tests.auth_helpers import sso_auth_headers
+
+    analysis_cache.set_entry(
+        "p1-a",
+        root_cause="r1",
+        suggested_solution="s1",
+        source="llm",
+        confidence=0.9,
+        metadata={"created_by": "u1", "product_code": "PROD-A"},
+    )
+    analysis_cache.set_entry(
+        "p1-b",
+        root_cause="r2",
+        suggested_solution="s2",
+        source="llm",
+        confidence=0.9,
+        metadata={"created_by": "u2", "created_by_role": "admin", "product_code": "PROD-A"},
+    )
+    analysis_cache.set_entry(
+        "p2-a",
+        root_cause="r3",
+        suggested_solution="s3",
+        source="llm",
+        confidence=0.9,
+        metadata={"created_by": "u1", "product_code": "PROD-B"},
+    )
+
+    fastapi_app.dependency_overrides[get_identity_provider] = lambda: EntraOidcIdentityProvider()
+    client = TestClient(fastapi_app, raise_server_exceptions=True)
+    try:
+        # Engineer cannot bulk-purge product cache.
+        denied = client.delete(
+            "/api/cache/analysis?product=PROD-A",
+            headers=sso_auth_headers("eng1", roles=(ROLE_ENGINEER,)),
+        )
+        assert denied.status_code == 403
+
+        # Curator can bulk-purge all entries for PROD-A, leaving PROD-B intact.
+        resp = client.delete(
+            "/api/cache/analysis?product=PROD-A",
+            headers=sso_auth_headers("cur1", roles=(ROLE_CURATOR,)),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"product": "PROD-A", "purged": 2}
+        remaining = [e["cache_key"] for e in analysis_cache.list_entries(actor_is_admin=True)]
+        assert remaining == ["p2-a"]
+    finally:
+        fastapi_app.dependency_overrides.clear()

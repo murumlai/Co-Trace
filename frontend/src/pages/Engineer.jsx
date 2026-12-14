@@ -4,8 +4,10 @@ import { useAuth } from '../auth'
 import { groupAttempts } from '../unitAttempts'
 import { DEFAULT_ENGINEER_VIEW_STATE } from '../workspaceState'
 import {
+  ADVISORY_BANNER_TEXT,
   ANALYSIS_SOURCE_LABEL,
   assessEvidence,
+  buildProvenanceSummary,
   modelConfidenceLabel,
 } from '../diagnosisPresentation'
 import { validateEvidenceReferences } from '../evidenceReferences'
@@ -727,6 +729,8 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
           </p>
         )}
       </div>
+
+      <AdvisoryBanner />
 
       {clustersError && (
         <ResourceNotice
@@ -1711,11 +1715,46 @@ function Guidance({ attempt }) {
   )
 }
 
+function AdvisoryBanner() {
+  return (
+    <div
+      role="note"
+      aria-label="Advisory verification notice"
+      className="mb-4 flex items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs font-medium text-warning"
+    >
+      <span aria-hidden="true">⚠</span>
+      <span>{ADVISORY_BANNER_TEXT}</span>
+    </div>
+  )
+}
+
+function ProvenanceBadgeStrip({ attempt }) {
+  const provenance = buildProvenanceSummary(attempt)
+  return (
+    <div
+      aria-label="Diagnosis provenance"
+      className="mb-4 flex flex-wrap items-center gap-2 text-xs"
+    >
+      <span className="text-muted">Provenance:</span>
+      <Badge tone={provenance.tone}>{provenance.badgeLabel}</Badge>
+      {provenance.knowledgeDocIds.length > 0 && (
+        <Badge tone="accent">
+          Knowledge docs: {provenance.knowledgeDocIds.join(', ')}
+        </Badge>
+      )}
+    </div>
+  )
+}
+
 function PlaybookNotice({ attempt, onReviewKnowledge }) {
   if (attempt.analysis_source !== 'playbook') return null
   return (
     <div className="mb-4 flex flex-wrap items-center gap-2 border-l-2 border-teal pl-3">
-      <Badge tone="pass">Deterministic reviewed playbook</Badge>
+      <Badge tone="pass">
+        Deterministic reviewed playbook
+        {attempt.playbook_id ? ` · ${attempt.playbook_id}` : ''}
+        {attempt.playbook_approved_by ? ` · approved by ${attempt.playbook_approved_by}` : ''}
+      </Badge>
       <Button
         variant="ghost"
         className="px-2 py-1"
@@ -1776,6 +1815,8 @@ function FailureBlock({ attempt, index, total, isFinal, showSnippet, reanalyzing
         </p>
       )}
 
+      <AdvisoryBanner />
+      <ProvenanceBadgeStrip attempt={attempt} />
       <DiagnosisMetadata attempt={attempt} />
       <PlaybookNotice attempt={attempt} onReviewKnowledge={onReviewKnowledge} />
 

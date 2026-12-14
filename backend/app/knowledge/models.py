@@ -18,6 +18,21 @@ from pydantic import BaseModel, Field
 
 DocumentCategory = Literal["hld", "debug_learning", "product_overview", "rfc_knowledge", "uncategorized"]
 
+
+class MakerCheckerViolationError(PermissionError):
+    """Raised when an actor attempts to self-approve a grounding artifact."""
+
+
+class RevisionNotFoundError(ValueError):
+    """Raised when a rollback targets a revision version that does not exist."""
+
+
+def actors_match(left: str | None, right: str | None) -> bool:
+    """Case-insensitive identity equality helper for maker-checker checks."""
+    a = (left or "").strip().casefold()
+    b = (right or "").strip().casefold()
+    return bool(a and b and a == b)
+
 # Higher number == retrieved first when scores tie. RFC knowledge directly maps
 # failure signatures to RFC guidance, so it ranks above debug_learning.
 CATEGORY_PRIORITY: dict[str, int] = {
@@ -60,12 +75,44 @@ class KnownFailureEntry(BaseModel):
     updated_at: Optional[str] = None
 
 
+class PlaybookRevision(BaseModel):
+    """Immutable snapshot of a prior playbook revision for audit and rollback."""
+
+    version: int
+    recorded_at: str
+    recorded_by: Optional[str] = None
+    product_code: str
+    log_signature: Optional[str] = None
+    symptom: Optional[str] = None
+    failing_step: Optional[str] = None
+    root_cause: Optional[str] = None
+    corrective_action: Optional[str] = None
+    station_check: Optional[str] = None
+    confidence: Optional[str] = None
+    applies_to: Optional[str] = None
+    review_status: Literal["draft", "reviewed", "retired"] = "draft"
+    created_by: Optional[str] = None
+    updated_by: Optional[str] = None
+    approved_by: Optional[str] = None
+    approved_at: Optional[str] = None
+
+
 class AdminPlaybookEntry(KnownFailureEntry):
     playbook_id: str
     product_code: str
     review_status: Literal["draft", "reviewed", "retired"] = "draft"
     source: Literal["admin"] = "admin"
     created_at: str
+    created_by: Optional[str] = None
+    updated_by: Optional[str] = None
+    approved_by: Optional[str] = None
+    approved_at: Optional[str] = None
+    version: int = 1
+    history: list[PlaybookRevision] = Field(default_factory=list)
+
+
+class PlaybookRollbackRequest(BaseModel):
+    version: int = Field(ge=1)
 
 
 class PlaybookCreateRequest(BaseModel):
@@ -122,6 +169,9 @@ class SourceDocument(BaseModel):
     content_hash: str = ""
     size_bytes: int = 0
     source_root: str = ""
+    uploaded_by: Optional[str] = None
+    uploaded_at: Optional[str] = None
+    source_origin: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -180,6 +230,9 @@ class SourceDocumentMeta(BaseModel):
     size_bytes: int = 0
     section_count: int = 0
     source_root: str = ""
+    uploaded_by: Optional[str] = None
+    uploaded_at: Optional[str] = None
+    source_origin: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
 

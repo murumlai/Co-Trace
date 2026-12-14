@@ -231,6 +231,9 @@ class Settings:
     AUDIT_SYSLOG_PORT: int = int(os.getenv("AUDIT_SYSLOG_PORT", "514"))
     ANALYSIS_CACHE_ENABLED: bool = _env_flag("ANALYSIS_CACHE_ENABLED", True)
     ANALYSIS_CACHE_FILE: str = os.getenv("ANALYSIS_CACHE_FILE", os.path.join(WORK_DIR, "analysis_cache.json"))
+    ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE: float = float(
+        os.getenv("ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE", "0.75")
+    )
     FEEDBACK_STORE_FILE: str = os.getenv("FEEDBACK_STORE_FILE", os.path.join(WORK_DIR, "feedback.json"))
     INVESTIGATION_ACTION_STORE_FILE: str = os.getenv("INVESTIGATION_ACTION_STORE_FILE", os.path.join(WORK_DIR, "investigation_actions.json"))
     UPLOAD_ZIP_MAX_FILES: int = int(os.getenv("UPLOAD_ZIP_MAX_FILES", "20000"))
@@ -275,6 +278,11 @@ class Settings:
     PRODUCT_KNOWLEDGE_PLAYBOOKS_FILE: str = os.getenv(
         "PRODUCT_KNOWLEDGE_PLAYBOOKS_FILE", _repo_path("admin_playbooks.json")
     )
+    PRODUCT_KNOWLEDGE_INTEGRITY_FILE: str = os.getenv(
+        "PRODUCT_KNOWLEDGE_INTEGRITY_FILE", _repo_path("knowledge_integrity.json")
+    )
+    KNOWLEDGE_INTEGRITY_ENABLED: bool = _env_flag("KNOWLEDGE_INTEGRITY_ENABLED", True)
+    KNOWLEDGE_INTEGRITY_KEY: str = os.getenv("KNOWLEDGE_INTEGRITY_KEY", "").strip()
     # Source folders scanned for supporting product documents. Both are optional.
     PRODUCT_KNOWLEDGE_SOURCE_DIRS: list[str] = [
         p for p in os.getenv(
@@ -392,6 +400,10 @@ class Settings:
             if len((self.JWT_SECRET or "").encode("utf-8")) < 32:
                 raise RuntimeError(
                     "JWT_SECRET must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
+                )
+            if (self.KNOWLEDGE_INTEGRITY_KEY or "").strip() and len(self.KNOWLEDGE_INTEGRITY_KEY.encode("utf-8")) < 32:
+                raise RuntimeError(
+                    "KNOWLEDGE_INTEGRITY_KEY must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
                 )
             if not self.COOKIE_SECURE:
                 raise RuntimeError(

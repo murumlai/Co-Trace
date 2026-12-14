@@ -222,10 +222,15 @@ class LexicalKnowledgeRetriever:
             log.exception("Could not load admin playbooks for %s.", product_code)
             return []
 
-    # --- pack loading (mtime-cached) ----------------------------------------
+    # --- pack loading (mtime-cached, integrity-verified before retrieval) ----
 
     def _ensure_loaded(self) -> tuple[KnowledgeIndex | None, KnowledgeManifest | None]:
         with self._lock:
+            if hasattr(self._store, "verify_integrity") and not self._store.verify_integrity():
+                self._index = None
+                self._manifest = None
+                self._loaded_signature = None
+                return None, None
             signature = self._pack_signature()
             if signature != self._loaded_signature:
                 self._index = self._store.load_index()
