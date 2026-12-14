@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
 import { useCallback, useState } from 'react'
-import { act, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { DEFAULT_ENGINEER_VIEW_STATE } from '../workspaceState'
 import Engineer from './Engineer'
 
@@ -66,6 +66,10 @@ function EngineerStateHarness({ onRender }) {
 }
 
 describe('Engineer Stakeholders drill-down rendering', () => {
+  afterEach(() => {
+    cleanup()
+  })
+
   beforeEach(() => {
     apiMocks.units.mockReset().mockResolvedValue({ units: [], run_count: 0 })
     apiMocks.clusters.mockReset().mockResolvedValue({
@@ -89,5 +93,58 @@ describe('Engineer Stakeholders drill-down rendering', () => {
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
 
     expect(renderCount).toBe(settledRenderCount)
+  })
+
+  test('renders advisory verification banner and explicit provenance badges on failed attempts', async () => {
+    const failedAttempt = {
+      unit_id: 'unit-fail-1',
+      serial_number: 'SN-1001',
+      product_code: 'M79060-001',
+      result: 'FAIL',
+      error_code: 'E_PWR',
+      error_message: '12V rail droop',
+      root_cause: 'Worn fixture pogo pin on slot 2',
+      suggested_solution: 'Inspect and replace pogo pin P12',
+      analysis_source: 'playbook',
+      playbook_id: 'pb-42',
+      playbook_approved_by: 'reviewer_bob',
+      knowledge_doc_ids: ['doc-hld-1', 'doc-debug-2'],
+      analysis_context_source: 'debug_excerpt',
+      signature: 'sig-1',
+    }
+    apiMocks.units.mockResolvedValue({
+      units: [
+        {
+          unit_id: 'unit-fail-1',
+          serial_number: 'SN-1001',
+          classification: 'fail',
+          result: 'FAIL',
+          attempt_count: 1,
+          failure_count: 1,
+          final: failedAttempt,
+          failures: [failedAttempt],
+        },
+      ],
+      run_count: 1,
+    })
+    apiMocks.clusters.mockResolvedValue({ clusters: [] })
+
+    render(
+      <Engineer
+        jobId="job-prov"
+        initialViewState={{
+          ...DEFAULT_ENGINEER_VIEW_STATE,
+          columns: [...DEFAULT_ENGINEER_VIEW_STATE.columns],
+          expanded: 'unit-fail-1',
+        }}
+        onViewStateChange={() => {}}
+        feedbackDrafts={{}}
+        onFeedbackDraftsChange={() => {}}
+      />
+    )
+
+    expect((await screen.findAllByText('Advisory — verify before manufacturing action')).length).toBeGreaterThan(0)
+    expect(await screen.findByText('Reviewed playbook pb-42 · approved by reviewer_bob')).toBeTruthy()
+    expect(screen.getByText('Knowledge docs: doc-hld-1, doc-debug-2')).toBeTruthy()
   })
 })

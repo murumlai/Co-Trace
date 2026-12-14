@@ -111,6 +111,7 @@ def test_reviewed_playbook_precedes_cache_and_llm(tmp_path) -> None:
     assert cache.put_calls == 0
     assert record.analysis_source == "playbook"
     assert record.playbook_id == playbook.playbook_id
+    assert record.playbook_approved_by == "reviewer"
     assert record.analysis_cache_key is None
     assert job.llm_metrics.playbook_hits == 1
     assert job.llm_metrics.calls_skipped_by_cache == 1
@@ -131,6 +132,7 @@ def test_duplicate_signature_keeps_playbook_provenance(tmp_path) -> None:
 
     assert first.analysis_source == second.analysis_source == "playbook"
     assert first.playbook_id == second.playbook_id == "playbook-1"
+    assert first.playbook_approved_by == second.playbook_approved_by == "reviewer"
     assert job.llm_metrics.playbook_hits == 2
     assert job.llm_metrics.cache_hits == 0
 

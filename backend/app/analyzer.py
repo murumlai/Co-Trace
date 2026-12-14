@@ -211,6 +211,7 @@ def _analyze_unit(
                 suggested_solution=pb_action or _insufficient_solution(),
                 source="playbook",
                 playbook_id=playbook.playbook_id,
+                playbook_approved_by=getattr(playbook, "approved_by", None),
             )
         job.signature_cache[sig] = cached_analysis
         rec.analysis_cache_key = None
@@ -275,10 +276,17 @@ def _analyze_unit(
             root = str(cached_entry.get("root_cause") or "").strip() or _insufficient_root_cause(rec.error_code, err_msg)
             solution = str(cached_entry.get("suggested_solution") or "").strip() or _insufficient_solution()
             root, solution = _apply_exact_knowledge_fallback(rec, knowledge, root, solution)
+            model_ident = cached_entry.get("model_identity") if isinstance(cached_entry.get("model_identity"), dict) else {}
+            cached_model = _cache_text(
+                model_ident.get("reasoning_model")
+                or model_ident.get("mini_model")
+                or cached_entry.get("analysis_model")
+            )
             cached_analysis = AnalysisResult(
                 root_cause=root,
                 suggested_solution=solution,
                 source="local-cache",
+                analysis_model=cached_model,
                 confidence=_cache_confidence(cached_entry.get("confidence")),
                 root_cause_category=_cache_text(cached_entry.get("root_cause_category")),
                 evidence_summary=_cache_text(cached_entry.get("evidence_summary")),
@@ -318,10 +326,16 @@ def _analyze_unit(
     root, solution, source = analysis_result.as_tuple()
     root, solution = _apply_exact_knowledge_fallback(rec, knowledge, root, solution)
     job.llm_metrics.merge(analysis_result.metrics)
+    resolved_model = (
+        analysis_result.analysis_model
+        or analysis_result.metrics.reasoning.model
+        or analysis_result.metrics.mini.model
+    )
     cached_analysis = analysis_result.without_metrics().model_copy(
         update={
             "root_cause": root,
             "suggested_solution": solution,
+            "analysis_model": resolved_model,
             "analysis_origin_unit_id": rec.unit_id,
         }
     )
@@ -380,6 +394,13 @@ def _retrieve_knowledge(
     rec.knowledge_hash = knowledge.knowledge_hash or None
     rec.knowledge_match_status = knowledge.match_status
     rec.knowledge_section_ids = list(knowledge.matched_section_ids)
+    rec.knowledge_doc_ids = list(
+        dict.fromkeys(
+            m.doc_id
+            for m in knowledge.matches
+            if m.doc_id and m.section_id in knowledge.matched_section_ids
+        )
+    )
     rec.knowledge_categories = list(knowledge.matched_categories)
     return knowledge
 
@@ -547,9 +568,11 @@ def _apply_analysis_to_record(
     record.root_cause = analysis.root_cause
     record.suggested_solution = analysis.suggested_solution
     record.analysis_source = source or analysis.source
+    record.analysis_model = analysis.analysis_model
     record.evidence_consumed = evidence_consumed
     record.analysis_origin_unit_id = analysis.analysis_origin_unit_id
     record.playbook_id = analysis.playbook_id
+    record.playbook_approved_by = analysis.playbook_approved_by
     record.confidence = analysis.confidence
     record.root_cause_category = analysis.root_cause_category
     record.evidence_summary = analysis.evidence_summary
