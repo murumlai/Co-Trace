@@ -229,6 +229,8 @@ class Settings:
     AUDIT_LOG_FILE: str = os.getenv("AUDIT_LOG_FILE", os.path.join(WORK_DIR, "audit.jsonl"))
     AUDIT_SYSLOG_HOST: str = os.getenv("AUDIT_SYSLOG_HOST", "").strip()
     AUDIT_SYSLOG_PORT: int = int(os.getenv("AUDIT_SYSLOG_PORT", "514"))
+    REDACTION_EXTRA_PATTERNS_FILE: str = os.getenv("REDACTION_EXTRA_PATTERNS_FILE", "").strip()
+    DLP_EGRESS_GATE_ENABLED: bool = _env_flag("DLP_EGRESS_GATE_ENABLED", True)
     ANALYSIS_CACHE_ENABLED: bool = _env_flag("ANALYSIS_CACHE_ENABLED", True)
     ANALYSIS_CACHE_FILE: str = os.getenv("ANALYSIS_CACHE_FILE", os.path.join(WORK_DIR, "analysis_cache.json"))
     ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE: float = float(

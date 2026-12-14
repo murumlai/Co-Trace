@@ -34,9 +34,10 @@ from typing import Any, Protocol
 
 import httpx
 
+from .audit_log import get_audit_logger
 from .config import settings, validate_copilot_url
 from .models import AnalysisResult, LlmAnalysisResult, LlmModelRole, LlmUsageMetrics
-from .redaction import redact
+from .redaction import check_egress_safe, redact
 
 
 _DIAGNOSE_SYSTEM_PROMPT = (
@@ -129,6 +130,21 @@ class CopilotTransientError(CopilotError):
 
 class CopilotResponseError(CopilotError):
     """Non-JSON, empty, or oversized provider response."""
+
+
+class CopilotEgressBlockedError(CopilotError):
+    """Outbound AI call aborted by the fail-closed pre-send DLP gate."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        reasons: tuple[str, ...] = (),
+        matched_rules: tuple[str, ...] = (),
+    ) -> None:
+        self.reasons = reasons
+        self.matched_rules = matched_rules
+        super().__init__(detail)
 
 
 def _secret_values() -> list[str]:
@@ -642,8 +658,41 @@ def active_reasoning_model() -> str:
     return settings.COPILOT_REASONING_MODEL
 
 
+def _enforce_egress_dlp_gate(user_prompt: str, *, model: str) -> None:
+    """Invoke fail-closed pre-send DLP check immediately before outbound AI calls."""
+    egress = check_egress_safe(user_prompt)
+    if egress.allowed:
+        return
+    summary = ", ".join(egress.matched_rules or egress.reasons) or "dlp_policy_violation"
+    log.warning("Blocked outbound AI call to %s by pre-send DLP gate: %s", model, summary)
+    try:
+        get_audit_logger().record(
+            action="ai.egress_blocked",
+            outcome="denied",
+            resource_type="llm_prompt",
+            resource_id=model,
+            actor_id="system",
+            actor_login="system",
+            metadata={
+                "model": model,
+                "matched_rules": list(egress.matched_rules),
+                "reasons": list(egress.reasons),
+                "hit_count": egress.hit_count,
+                "error": egress.error,
+            },
+        )
+    except Exception:  # noqa: BLE001 - never bypass DLP block if audit sink fails
+        log.exception("Failed to emit ai.egress_blocked audit record")
+    raise CopilotEgressBlockedError(
+        f"DLP gate blocked AI egress ({summary})",
+        reasons=egress.reasons,
+        matched_rules=egress.matched_rules,
+    )
+
+
 def complete(system_prompt: str, user_prompt: str, model: str) -> CopilotCompletion:
     """Run one non-streaming completion via the configured enterprise Copilot backend."""
+    _enforce_egress_dlp_gate(user_prompt, model=model)
     if settings.LLM_PROVIDER == "copilot_cli":
         from . import copilot_cli_client  # noqa: PLC0415
 
@@ -1221,9 +1270,9 @@ def analyze_with_metrics(
                     credit_tokens_per_credit=settings.LLM_TOKEN_CREDIT_SIZE,
                 )
                 metrics.add_model_error("mini", model=mini_model)
-                if isinstance(exc, (CopilotAuthError, CopilotConfigError)):
+                if isinstance(exc, (CopilotAuthError, CopilotConfigError, CopilotEgressBlockedError)):
                     active_role = None
-                    log.warning("Copilot mini model call failed because authentication/configuration is unavailable.", exc_info=True)
+                    log.warning("Copilot mini model call aborted (%s).", type(exc).__name__, exc_info=True)
                     raise
                 log.warning("Copilot mini model call failed; continuing to reasoning with raw context.", exc_info=True)
             finally:
@@ -1265,6 +1314,18 @@ def analyze_with_metrics(
         log.info("Copilot analysis finished: %s output chars.", len(content))
         return LlmAnalysisResult(
             **analysis.model_dump(),
+            metrics=metrics,
+        )
+    except CopilotEgressBlockedError as exc:
+        from . import llm_client
+
+        log.warning("AI egress aborted by DLP gate; degrading safely to offline_stub: %s", exc)
+        root, solution, _ = llm_client._offline_stub(error_code, error_message)
+        reason = ", ".join(exc.matched_rules or exc.reasons) or "policy"
+        return LlmAnalysisResult(
+            root_cause=root,
+            suggested_solution=f"{solution} (AI egress blocked by DLP gate: {reason})",
+            source="stub",
             metrics=metrics,
         )
     except Exception as exc:  # noqa: BLE001 - degrade gracefully to stub
