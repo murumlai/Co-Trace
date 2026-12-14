@@ -236,3 +236,118 @@ class TestKnowledgeDeleteDocument:
         resp = client.delete("/api/knowledge/documents/deadbeef", headers=_admin_auth(client))
         assert resp.status_code == 404
 
+
+class TestKnowledgeCuratorStagingWorkflow:
+    def test_two_step_stage_preview_and_curator_approve(self, env, tmp_path, monkeypatch):
+        from app.dependencies import get_knowledge_staging
+        from app.knowledge import parsing
+        from app.knowledge.models import ExtractedSection
+        from app.knowledge.service import KnowledgeStagingStore
+        from app.main import app as fastapi_app
+
+        client, state = env
+        staging = KnowledgeStagingStore(staging_root=str(tmp_path / "stage"))
+        fastapi_app.dependency_overrides[get_knowledge_staging] = lambda: staging
+
+        def fake_parse(doc):
+            return "hash-1", [
+                ExtractedSection(
+                    section_id=f"{doc.doc_id}-s000",
+                    doc_id=doc.doc_id,
+                    product_code=doc.product_code,
+                    category=doc.category,
+                    heading="Power Notes",
+                    text="Contact owner@intel.com at FAB-42 for lot=L778899 on 10.1.2.3.",
+                )
+            ]
+
+        monkeypatch.setattr(parsing, "parse_document", fake_parse)
+
+        # Non-curator cannot stage.
+        denied = client.post(
+            "/api/knowledge/stage",
+            headers=_auth(client),
+            files={"file": ("M79060-001_Debug.pdf", io.BytesIO(b"%PDF-1.4 fake"), "application/pdf")},
+        )
+        assert denied.status_code == 403
+
+        # Step 1: Stage & inspect scrubbed preview — NO LLM summarization runs yet.
+        staged = client.post(
+            "/api/knowledge/stage",
+            headers=_admin_auth(client),
+            files={"file": ("M79060-001_Debug.pdf", io.BytesIO(b"%PDF-1.4 fake"), "application/pdf")},
+        )
+        assert staged.status_code == 200
+        body = staged.json()
+        stage_id = body["stage_id"]
+        assert body["status"] == "pending_review"
+        assert body["egress_safe"] is True
+        assert body["total_redaction_hits"] >= 4
+        preview = body["sections"][0]["scrubbed_preview"]
+        assert "owner@intel.com" not in preview
+        assert "FAB-42" not in preview
+        assert "L778899" not in preview
+        assert "10.1.2.3" not in preview
+        assert state["ingestion"].rebuilt == 0
+        assert not (tmp_path / "product_docs" / "M79060-001_Debug.pdf").exists()
+
+        # Preview is retrievable by stage_id.
+        fetched = client.get(f"/api/knowledge/stage/{stage_id}", headers=_admin_auth(client))
+        assert fetched.status_code == 200
+        assert fetched.json()["stage_id"] == stage_id
+
+        # Non-curator cannot approve.
+        assert client.post(f"/api/knowledge/stage/{stage_id}/approve", headers=_auth(client)).status_code == 403
+        assert state["ingestion"].rebuilt == 0
+
+        # Step 2: Curator approves -> file promoted & ingestion/summarization triggered.
+        approved = client.post(f"/api/knowledge/stage/{stage_id}/approve", headers=_admin_auth(client))
+        assert approved.status_code == 200
+        assert approved.json()["status"] == "approved"
+        assert approved.json()["approved_by"] == "admin"
+        assert (tmp_path / "product_docs" / "M79060-001_Debug.pdf").exists()
+        assert state["ingestion"].rebuilt == 1
+
+        # Re-approving the same stage_id returns 409.
+        again = client.post(f"/api/knowledge/stage/{stage_id}/approve", headers=_admin_auth(client))
+        assert again.status_code == 409
+
+    def test_staged_document_failing_dlp_cannot_be_approved(self, env, tmp_path, monkeypatch):
+        from app.dependencies import get_knowledge_staging
+        from app.knowledge import parsing
+        from app.knowledge.models import ExtractedSection
+        from app.knowledge.service import KnowledgeStagingStore
+        from app.main import app as fastapi_app
+        from app.redaction import EgressCheckResult
+
+        client, state = env
+        staging = KnowledgeStagingStore(staging_root=str(tmp_path / "stage"))
+        fastapi_app.dependency_overrides[get_knowledge_staging] = lambda: staging
+
+        monkeypatch.setattr(
+            parsing,
+            "parse_document",
+            lambda doc: (
+                "hash-2",
+                [ExtractedSection(section_id="s0", doc_id=doc.doc_id, text="Residual sensitive text")],
+            ),
+        )
+        monkeypatch.setattr(
+            "app.knowledge.service.check_egress_safe",
+            lambda _text: EgressCheckResult(allowed=False, reasons=("unredacted_custom",)),
+        )
+
+        staged = client.post(
+            "/api/knowledge/stage",
+            headers=_admin_auth(client),
+            files={"file": ("M79060-001_Debug.pdf", io.BytesIO(b"%PDF-1.4 fake"), "application/pdf")},
+        )
+        assert staged.status_code == 200
+        assert staged.json()["egress_safe"] is False
+
+        stage_id = staged.json()["stage_id"]
+        blocked = client.post(f"/api/knowledge/stage/{stage_id}/approve", headers=_admin_auth(client))
+        assert blocked.status_code == 400
+        assert state["ingestion"].rebuilt == 0
+
+

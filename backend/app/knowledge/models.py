@@ -191,6 +191,40 @@ class ExtractedSection(BaseModel):
         return len(self.text)
 
 
+class StagedSectionPreview(BaseModel):
+    """Redacted preview of one extracted section awaiting curator approval."""
+
+    section_id: str
+    heading: Optional[str] = None
+    category: DocumentCategory = "uncategorized"
+    scrubbed_preview: str = ""
+    char_count: int = 0
+    redaction_hits: int = 0
+    matched_rules: list[str] = Field(default_factory=list)
+    egress_safe: bool = True
+    egress_reasons: list[str] = Field(default_factory=list)
+
+
+class StagedDocumentRecord(BaseModel):
+    """Two-step curator staging record before LLM document summarization."""
+
+    stage_id: str
+    filename: str
+    product_code: Optional[str] = None
+    product_family_code: Optional[str] = None
+    category: DocumentCategory = "uncategorized"
+    size_bytes: int = 0
+    duplicate_policy: str = "error"
+    staged_by: str
+    staged_at: str
+    status: Literal["pending_review", "approved", "rejected"] = "pending_review"
+    approved_by: Optional[str] = None
+    approved_at: Optional[str] = None
+    total_redaction_hits: int = 0
+    egress_safe: bool = True
+    sections: list[StagedSectionPreview] = Field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Curated section record (one JSONL line each — no raw text)
 # ---------------------------------------------------------------------------

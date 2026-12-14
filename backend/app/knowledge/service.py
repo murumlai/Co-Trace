@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import shutil
+import threading
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 
 from ..config import settings
+from ..redaction import check_egress_safe
 from . import parsing, summarizer as summarizer_mod
 from .models import (
     CATEGORY_PRIORITY,
@@ -21,9 +26,11 @@ from .models import (
     SectionIndexEntry,
     SourceDocument,
     SourceDocumentMeta,
+    StagedDocumentRecord,
+    StagedSectionPreview,
 )
 from .storage import KnowledgeStore
-from .summarizer import LlmSectionSummarizer, ProductKnowledgeError
+from .summarizer import LlmSectionSummarizer, ProductKnowledgeError, redact_extracted_section
 
 log = logging.getLogger("cotrace.knowledge")
 
@@ -292,3 +299,169 @@ def _global_hash(products: list[ProductManifestEntry]) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+class StagingNotFoundError(KeyError):
+    """Raised when a requested staged document ID does not exist."""
+
+
+class StagingStateError(RuntimeError):
+    """Raised when a staged document is not in a valid state for approval."""
+
+
+class KnowledgeStagingStore:
+    """Two-step staging store for curator preview before AI summarization.
+
+    Documents are parsed, redacted, and checked with ``check_egress_safe()``
+    strictly in-process without making any outbound LLM call. Only after an
+    authorized curator inspects the scrubbed preview and explicitly approves
+    the staged ID is the document promoted to the knowledge docs directory for
+    summarization.
+    """
+
+    def __init__(self, staging_root: str | None = None, *, max_entries: int = 50) -> None:
+        self._explicit_root = staging_root
+        self._max_entries = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._records: dict[str, tuple[StagedDocumentRecord, str]] = {}
+
+    def _root(self) -> str:
+        return self._explicit_root or os.path.join(settings.WORK_DIR, "knowledge_stage")
+
+    def stage_file(
+        self,
+        staged_path: str,
+        *,
+        filename: str,
+        staged_by: str,
+        duplicate_policy: str = "error",
+        stage_id: str | None = None,
+    ) -> StagedDocumentRecord:
+        doc = parsing.describe_document(staged_path, source_root="stage")
+        # Override filename to the sanitized target name in case staged_path used a temp name.
+        doc = doc.model_copy(
+            update={
+                "filename": filename,
+                "product_code": parsing.extract_product_code(filename),
+                "product_family_code": parsing.extract_product_family_code(filename),
+                "category": parsing.detect_category(filename),
+            }
+        )
+        _, parsed_sections = parsing.parse_document(doc)
+        previews: list[StagedSectionPreview] = []
+        total_hits = 0
+        all_safe = True
+        for section in parsed_sections:
+            scrubbed, outcome = redact_extracted_section(section)
+            egress = check_egress_safe(scrubbed.text)
+            heading_egress = check_egress_safe(scrubbed.heading) if scrubbed.heading else egress
+            section_safe = egress.allowed and heading_egress.allowed
+            reasons = list(dict.fromkeys([*egress.reasons, *(heading_egress.reasons if scrubbed.heading else ())]))
+            total_hits += outcome.hits
+            if not section_safe:
+                all_safe = False
+            previews.append(
+                StagedSectionPreview(
+                    section_id=scrubbed.section_id,
+                    heading=scrubbed.heading,
+                    category=scrubbed.category,
+                    scrubbed_preview=scrubbed.text,
+                    char_count=len(scrubbed.text),
+                    redaction_hits=outcome.hits,
+                    matched_rules=list(outcome.matched_rules),
+                    egress_safe=section_safe,
+                    egress_reasons=reasons,
+                )
+            )
+
+        sid = stage_id or uuid.uuid4().hex
+        record = StagedDocumentRecord(
+            stage_id=sid,
+            filename=filename,
+            product_code=doc.product_code,
+            product_family_code=doc.product_family_code,
+            category=doc.category,
+            size_bytes=doc.size_bytes,
+            duplicate_policy=duplicate_policy,
+            staged_by=staged_by,
+            staged_at=_now(),
+            status="pending_review",
+            total_redaction_hits=total_hits,
+            egress_safe=all_safe,
+            sections=previews,
+        )
+        with self._lock:
+            self._records[sid] = (record, staged_path)
+            while len(self._records) > self._max_entries:
+                oldest_id = next(iter(self._records))
+                _, old_path = self._records.pop(oldest_id)
+                self._cleanup_file(old_path)
+        return record.model_copy(deep=True)
+
+    def get(self, stage_id: str) -> StagedDocumentRecord | None:
+        with self._lock:
+            item = self._records.get(stage_id)
+            return item[0].model_copy(deep=True) if item else None
+
+    def approve(
+        self,
+        stage_id: str,
+        *,
+        approved_by: str,
+        dest_dir: str,
+    ) -> tuple[StagedDocumentRecord, str]:
+        with self._lock:
+            item = self._records.get(stage_id)
+            if item is None:
+                raise StagingNotFoundError(f"Staged document '{stage_id}' not found.")
+            record, staged_path = item
+            if record.status != "pending_review":
+                raise StagingStateError(
+                    f"Staged document '{stage_id}' is already '{record.status}'."
+                )
+            if not record.egress_safe:
+                raise ProductKnowledgeError(
+                    f"Staged document '{stage_id}' failed pre-send DLP check and cannot be approved for AI summarization."
+                )
+            if not os.path.isfile(staged_path):
+                raise StagingNotFoundError(f"Staged file for '{stage_id}' is no longer present on disk.")
+            os.makedirs(dest_dir, exist_ok=True)
+            dest_path = os.path.join(dest_dir, record.filename)
+            shutil.copyfile(staged_path, dest_path)
+            self._cleanup_file(staged_path)
+            updated = record.model_copy(
+                update={
+                    "status": "approved",
+                    "approved_by": approved_by,
+                    "approved_at": _now(),
+                }
+            )
+            self._records[stage_id] = (updated, dest_path)
+            return updated.model_copy(deep=True), dest_path
+
+    def reject(self, stage_id: str) -> bool:
+        with self._lock:
+            item = self._records.pop(stage_id, None)
+            if item is None:
+                return False
+            _, staged_path = item
+            self._cleanup_file(staged_path)
+            return True
+
+    def allocate_stage_path(self, filename: str) -> tuple[str, str]:
+        sid = uuid.uuid4().hex
+        stage_dir = os.path.join(self._root(), sid)
+        os.makedirs(stage_dir, exist_ok=True)
+        return sid, os.path.join(stage_dir, filename)
+
+    @staticmethod
+    def _cleanup_file(path: str) -> None:
+        try:
+            if path and os.path.isfile(path):
+                os.remove(path)
+            parent = os.path.dirname(path)
+            if parent and os.path.isdir(parent) and not os.listdir(parent):
+                os.rmdir(parent)
+        except OSError:
+            pass
+

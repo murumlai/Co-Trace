@@ -54,6 +54,7 @@ from .dependencies import (
     get_investigation_action_store,
     get_knowledge_ingestion,
     get_knowledge_retriever,
+    get_knowledge_staging,
     get_knowledge_store,
     get_orchestrator,
     get_playbook_store,
@@ -68,6 +69,7 @@ from .knowledge.models import (
     PlaybookUpdateRequest,
     RevisionNotFoundError,
 )
+from .knowledge.service import StagingNotFoundError, StagingStateError
 from .knowledge.summarizer import ProductKnowledgeError, is_llm_backend_available
 from .logging_config import setup_backend_logging, write_frontend_log
 from .models import AcronymRollbackRequest, AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
@@ -1475,6 +1477,167 @@ def delete_acronym(
         metadata={"product_code": product},
     )
     return {"deleted": acronym.upper(), "product_code": product}
+
+
+@app.post("/api/knowledge/stage")
+async def knowledge_stage_upload(
+    request: Request,
+    file: UploadFile = File(...),
+    duplicate_policy: str = Form("error"),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_knowledge_store),
+    staging: Any = Depends(get_knowledge_staging),
+) -> dict:
+    """Step 1 of two-step curator upload: parse, redact, and preview without calling the LLM."""
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in _ALLOWED_DOC_EXTS:
+        raise HTTPException(400, f"Unsupported document type: {ext or 'unknown'} (PDF/DOCX/XLSX only)")
+    existing = _uploaded_document_state(file.filename or "", store)
+    policy = (duplicate_policy or "error").strip().lower()
+    if policy not in {"error", "replace", "keep"}:
+        raise HTTPException(400, "duplicate_policy must be one of: error, replace, keep")
+    if existing["exists"] and policy == "error":
+        raise HTTPException(409, f"{existing['filename']} already exists in the product-docs folder.")
+
+    stage_id, staged_path = staging.allocate_stage_path(existing["filename"])
+    size = 0
+    limit = settings.PRODUCT_KNOWLEDGE_UPLOAD_MAX_BYTES
+    try:
+        with open(staged_path, "wb") as fh:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    fh.close()
+                    os.remove(staged_path)
+                    raise HTTPException(400, f"Document exceeds size limit ({limit} bytes)")
+                fh.write(chunk)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(400, f"Could not stage document: {exc}") from exc
+
+    try:
+        record = staging.stage_file(
+            staged_path,
+            filename=existing["filename"],
+            staged_by=user.login,
+            duplicate_policy=policy,
+            stage_id=stage_id,
+        )
+    except ProductKnowledgeError as exc:
+        staging.reject(stage_id)
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        staging.reject(stage_id)
+        raise HTTPException(400, f"Could not parse staged document: {type(exc).__name__}: {exc}") from exc
+
+    _audit(
+        request,
+        user,
+        action="knowledge.stage",
+        resource_type="knowledge_document",
+        resource_id=record.stage_id,
+        metadata={
+            "filename": record.filename,
+            "product_code": record.product_code,
+            "section_count": len(record.sections),
+            "total_redaction_hits": record.total_redaction_hits,
+            "egress_safe": record.egress_safe,
+        },
+    )
+    return record.model_dump()
+
+
+@app.get("/api/knowledge/stage/{stage_id}")
+def knowledge_stage_preview(
+    stage_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    staging: Any = Depends(get_knowledge_staging),
+) -> dict:
+    record = staging.get(stage_id)
+    if record is None:
+        raise HTTPException(404, "Staged document not found")
+    return record.model_dump()
+
+
+@app.post("/api/knowledge/stage/{stage_id}/approve")
+def knowledge_stage_approve(
+    stage_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    ingestion: Any = Depends(get_knowledge_ingestion),
+    retriever: Any = Depends(get_knowledge_retriever),
+    staging: Any = Depends(get_knowledge_staging),
+) -> dict:
+    """Step 2 of two-step curator upload: approve scrubbed preview and trigger summarization."""
+    try:
+        record, dest = staging.approve(
+            stage_id,
+            approved_by=user.login,
+            dest_dir=settings.PRODUCT_KNOWLEDGE_DOCS_DIR,
+        )
+    except StagingNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except StagingStateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ProductKnowledgeError as exc:
+        _audit(
+            request,
+            user,
+            action="knowledge.stage_approve",
+            resource_type="knowledge_document",
+            resource_id=stage_id,
+            outcome="denied",
+            metadata={"reason": "dlp_egress_blocked"},
+        )
+        raise HTTPException(400, str(exc)) from exc
+
+    job = _create_knowledge_job("upload", record.filename)
+    background.add_task(
+        _run_uploaded_document_knowledge_job,
+        job["job_id"],
+        ingestion,
+        retriever,
+        dest,
+        user.login,
+    )
+    _audit(
+        request,
+        user,
+        action="knowledge.stage_approve",
+        resource_type="knowledge_document",
+        resource_id=stage_id,
+        metadata={"filename": record.filename, "product_code": record.product_code, "job_id": job["job_id"]},
+    )
+    return {
+        "stage_id": record.stage_id,
+        "filename": record.filename,
+        "status": record.status,
+        "approved_by": record.approved_by,
+        "approved_at": record.approved_at,
+        "job_id": job["job_id"],
+        "job": job,
+    }
+
+
+@app.delete("/api/knowledge/stage/{stage_id}")
+def knowledge_stage_reject(
+    stage_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    staging: Any = Depends(get_knowledge_staging),
+) -> dict:
+    if not staging.reject(stage_id):
+        raise HTTPException(404, "Staged document not found")
+    _audit(
+        request,
+        user,
+        action="knowledge.stage_reject",
+        resource_type="knowledge_document",
+        resource_id=stage_id,
+    )
+    return {"stage_id": stage_id, "deleted": True}
 
 
 @app.post("/api/knowledge/upload")

@@ -14,7 +14,7 @@ from .job_registry import JobRegistry, registry as _registry
 from .knowledge.acronym_glossary import AcronymGlossaryService, AcronymGlossaryStore
 from .knowledge.playbook_store import AdminPlaybookStore
 from .knowledge.retriever import LexicalKnowledgeRetriever
-from .knowledge.service import KnowledgeIngestionService
+from .knowledge.service import KnowledgeIngestionService, KnowledgeStagingStore
 from .knowledge.storage import KnowledgeStore
 from .orchestrator import JobOrchestrator, _default_orchestrator as _orchestrator
 
@@ -29,6 +29,7 @@ _playbook_store = AdminPlaybookStore()
 _knowledge_store = KnowledgeStore()
 _knowledge_retriever = LexicalKnowledgeRetriever(_knowledge_store, _playbook_store)
 _knowledge_ingestion = KnowledgeIngestionService(_knowledge_store)
+_knowledge_staging = KnowledgeStagingStore()
 _acronym_glossary_store = AcronymGlossaryStore()
 _acronym_glossary_store.dedupe()  # self-heal any duplicate entries on startup
 _acronym_glossary_service = AcronymGlossaryService(_acronym_glossary_store)
@@ -96,6 +97,11 @@ def get_knowledge_store() -> KnowledgeStore:
 def get_knowledge_ingestion() -> KnowledgeIngestionService:
     """Provide the knowledge ingestion service (scan/parse/summarize/write)."""
     return _knowledge_ingestion
+
+
+def get_knowledge_staging() -> KnowledgeStagingStore:
+    """Provide the curator document staging store (scrubbed preview before summarization)."""
+    return _knowledge_staging
 
 
 def get_acronym_glossary_store() -> AcronymGlossaryStore:
