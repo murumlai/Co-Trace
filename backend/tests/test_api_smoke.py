@@ -230,7 +230,7 @@ class TestJobOwnership:
 
         assert resp.status_code == 400
 
-    def test_manager_route_applies_repeated_scope_filters(self, client, registry_with_owned_job):
+    def test_stakeholders_route_applies_repeated_scope_filters(self, client, registry_with_owned_job):
         from app.models import BatchMetadata, UnitRecord
 
         job = registry_with_owned_job.get("owned-job")
@@ -242,7 +242,7 @@ class TestJobOwnership:
         ]
 
         resp = client.get(
-            "/api/jobs/owned-job/manager?product=P1&product=NO-MATCH",
+            "/api/jobs/owned-job/stakeholders?product=P1&product=NO-MATCH",
             headers=auth_headers(login="octocat", github_id="42"),
         )
 
@@ -252,9 +252,9 @@ class TestJobOwnership:
         assert body["scope"]["filters"]["products"] == ["NO-MATCH", "P1"]
         assert body["batch"]["display_name"] == "Scoped batch"
 
-    def test_manager_route_rejects_invalid_time_scope(self, client, registry_with_owned_job):
+    def test_stakeholders_route_rejects_invalid_time_scope(self, client, registry_with_owned_job):
         resp = client.get(
-            "/api/jobs/owned-job/manager?start_time=not-a-time",
+            "/api/jobs/owned-job/stakeholders?start_time=not-a-time",
             headers=auth_headers(login="octocat", github_id="42"),
         )
 
@@ -270,7 +270,7 @@ class TestJobOwnership:
             ("GET", "/api/jobs/owned-job/clusters"),
             ("GET", "/api/jobs/owned-job/debug-packet?unit_id=u1"),
             ("POST", "/api/jobs/owned-job/units/u1/reanalyze"),
-            ("GET", "/api/jobs/owned-job/manager"),
+            ("GET", "/api/jobs/owned-job/stakeholders"),
             ("GET", "/api/jobs/owned-job/comparison"),
         ],
     )

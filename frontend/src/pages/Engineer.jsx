@@ -130,7 +130,7 @@ const compareGroups = (sortBy) => (left, right) => {
   )
 }
 
-export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnToManager, onReviewKnowledge, initialViewState, onViewStateChange, feedbackDrafts = {}, onFeedbackDraftsChange, actionDrafts = {}, onActionDraftsChange }) {
+export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnToStakeholders, onReviewKnowledge, initialViewState, onViewStateChange, feedbackDrafts = {}, onFeedbackDraftsChange, actionDrafts = {}, onActionDraftsChange }) {
   const {
     isAdmin,
     canMutateEngineer = true,
@@ -758,8 +758,8 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
 
       {drillDown && drillDownStats && (
         <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
-          <Button variant="ghost" className="px-2 py-1" onClick={onReturnToManager}>
-            Manager
+          <Button variant="ghost" className="px-2 py-1" onClick={onReturnToStakeholders}>
+            Stakeholders
           </Button>
           <span aria-hidden="true" className="text-muted">›</span>
           <span className="min-w-0 break-words text-ink">
@@ -777,8 +777,8 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
       {drillDownStats?.exact && (
         <p className="mb-4 text-xs text-muted">
           {drillDown?.selection_unavailable
-            ? `The exact Manager selection is unavailable${drillDown.selection_error ? `: ${drillDown.selection_error}` : '.'}`
-            : "Unit rows show each selected unit's latest outcome and available failure evidence; intermediate passing attempts remain included in the Manager count."}
+            ? `The exact Stakeholders selection is unavailable${drillDown.selection_error ? `: ${drillDown.selection_error}` : '.'}`
+            : "Unit rows show each selected unit's latest outcome and available failure evidence; intermediate passing attempts remain included in the Stakeholders count."}
         </p>
       )}
 

@@ -75,7 +75,7 @@ export default function RecentBatches({
               className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-ink focus-ring"
             >
               <option value="engineer">Engineer</option>
-              <option value="manager">Manager</option>
+              <option value="stakeholders">Stakeholders</option>
             </select>
           </label>
 

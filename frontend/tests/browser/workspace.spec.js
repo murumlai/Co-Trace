@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { installApiFixture, managerView } from './apiFixture'
+import { installApiFixture, stakeholderView } from './apiFixture'
 
 test('opens Home, reopens a batch, and navigates the real shell', async ({ page }) => {
   const pageErrors = []
@@ -16,7 +16,7 @@ test('opens Home, reopens a batch, and navigates the real shell', async ({ page 
   await page.getByRole('button', { name: /Synthetic batch/ }).click()
   await expect(page.getByRole('heading', { name: 'Engineer view' })).toBeVisible()
 
-  await page.getByRole('button', { name: 'Manager', exact: true }).click()
+  await page.getByRole('button', { name: 'Stakeholders', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Synthetic batch' })).toBeVisible()
   const downloadStarted = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Export CSV' }).click()
@@ -85,7 +85,7 @@ test('persists an acknowledged running job before polling completes', async ({ p
 test('reconstructs a large exact drill-down from its compact link', async ({ page }) => {
   const attemptIds = Array.from({ length: 1205 }, (_, index) => `attempt-${index}`)
   const fixture = await installApiFixture(page, new Map([
-    ['GET /api/jobs/synthetic-job/manager', {
+    ['GET /api/jobs/synthetic-job/stakeholders', {
       pareto: [{
         signature: 'sig-exact',
         count: 1205,
@@ -105,11 +105,11 @@ test('reconstructs a large exact drill-down from its compact link', async ({ pag
   expect(fixture.unexpected).toEqual([])
 })
 
-test('Back returns from an Engineer drill-down to the prior Manager scope', async ({ page }) => {
-  const scopedManager = {
-    ...managerView,
+test('Back returns from an Engineer drill-down to the prior Stakeholders scope', async ({ page }) => {
+  const scopedStakeholder = {
+    ...stakeholderView,
     summary: {
-      ...managerView.summary,
+      ...stakeholderView.summary,
       total_runs: 1,
       failed_attempts: 1,
       unique_units: 1,
@@ -131,12 +131,12 @@ test('Back returns from an Engineer drill-down to the prior Manager scope', asyn
     }],
   }
   const fixture = await installApiFixture(page, new Map([
-    ['GET /api/jobs/synthetic-job/manager', scopedManager],
+    ['GET /api/jobs/synthetic-job/stakeholders', scopedStakeholder],
   ]))
   await page.goto('/')
   await page.getByRole('button', { name: 'Recent batches' }).click()
   await page.getByRole('button', { name: /Synthetic batch/ }).click()
-  await page.getByRole('button', { name: 'Manager', exact: true }).click()
+  await page.getByRole('button', { name: 'Stakeholders', exact: true }).click()
   const metric = page.getByText('First observed pass rate', { exact: true }).first()
   const comparisonSummary = page.getByText('Qualified comparison', { exact: true })
   await expect(metric).toBeVisible()
@@ -151,7 +151,7 @@ test('Back returns from an Engineer drill-down to the prior Manager scope', asyn
   await page.goBack()
 
   await expect(page.getByRole('heading', { name: 'Synthetic batch' })).toBeVisible()
-  await expect(page).toHaveURL(/tab=manager/)
+  await expect(page).toHaveURL(/tab=stakeholders/)
   expect(fixture.unexpected).toEqual([])
 })
 
@@ -206,7 +206,7 @@ test('Engineer Back restores queue focus and action drafts survive tab navigatio
   await page.getByRole('button', { name: 'Enter Admin' }).click()
   await page.getByRole('button', { name: 'Exit Admin' }).click()
   await expect(page.getByLabel('Action assignee')).toHaveValue('Product team')
-  await page.getByRole('button', { name: 'Manager', exact: true }).click()
+  await page.getByRole('button', { name: 'Stakeholders', exact: true }).click()
   await page.getByRole('button', { name: 'Engineer', exact: true }).click()
   await page.getByText('Feedback and actions', { exact: true }).click()
   await expect(page.getByLabel('Action assignee')).toHaveValue('Product team')

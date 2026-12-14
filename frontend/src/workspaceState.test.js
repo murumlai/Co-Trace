@@ -34,7 +34,7 @@ test('restores identifiers and preferences without persisting free-text search',
       columns: ['product', 'failure'],
     },
     drillDown: { lot_id: 'LOT-A' },
-    managerScope: {
+    stakeholderScope: {
       products: ['P1'],
       lots: ['LOT-A'],
       stations: ['station-key'],
@@ -54,9 +54,9 @@ test('restores identifiers and preferences without persisting free-text search',
   assert.equal(restored.engineer.expanded, 'attempt-9')
   assert.deepEqual(restored.engineer.columns, ['product', 'failure'])
   assert.equal(restored.drillDown.lot_id, 'LOT-A')
-  assert.deepEqual(restored.managerScope.products, ['P1'])
-  assert.equal(restored.managerScope.targetMetric, 'latest_observed_unit_yield')
-  assert.equal(restored.managerScope.targetPercent, '95')
+  assert.deepEqual(restored.stakeholderScope.products, ['P1'])
+  assert.equal(restored.stakeholderScope.targetMetric, 'latest_observed_unit_yield')
+  assert.equal(restored.stakeholderScope.targetPercent, '95')
 })
 
 test('URL identifiers override the session workspace and preserve unrelated parameters', () => {
@@ -66,17 +66,17 @@ test('URL identifiers override the session workspace and preserve unrelated para
   const restored = loadWorkspaceState(
     storage,
     'user',
-    '?job=new-job&tab=manager&station=ST-02&host=TESTER-1&other=keep',
+    '?job=new-job&tab=stakeholders&station=ST-02&host=TESTER-1&other=keep',
   )
   assert.equal(restored.jobId, 'new-job')
-  assert.equal(restored.tab, 'manager')
+  assert.equal(restored.tab, 'stakeholders')
   assert.equal(restored.drillDown.station_id, 'ST-02')
   assert.equal(restored.drillDown.host, 'TESTER-1')
 
   const query = workspaceSearch(restored, '?other=keep&job=old-job')
   assert.match(query, /other=keep/)
   assert.match(query, /job=new-job/)
-  assert.match(query, /tab=manager/)
+  assert.match(query, /tab=stakeholders/)
   assert.match(query, /scope_station=ST-02|station=ST-02/)
   assert.doesNotMatch(query, /old-job/)
 })
@@ -131,17 +131,17 @@ test('persists drill-down selectors without large identity arrays', () => {
 test('explicit history entries clear omitted scope instead of inheriting saved filters', () => {
   const storage = memoryStorage()
   saveWorkspaceState(storage, 'user', {
-    tab: 'manager',
+    tab: 'stakeholders',
     jobId: 'old-job',
-    managerScope: { products: ['P1'], lots: ['LOT-1'], stations: ['ST-1'] },
+    stakeholderScope: { products: ['P1'], lots: ['LOT-1'], stations: ['ST-1'] },
   })
 
   const restored = loadWorkspaceState(storage, 'user', '?job=new-job&tab=engineer')
 
   assert.equal(restored.jobId, 'new-job')
-  assert.deepEqual(restored.managerScope.products, [])
-  assert.deepEqual(restored.managerScope.lots, [])
-  assert.deepEqual(restored.managerScope.stations, [])
+  assert.deepEqual(restored.stakeholderScope.products, [])
+  assert.deepEqual(restored.stakeholderScope.lots, [])
+  assert.deepEqual(restored.stakeholderScope.stations, [])
 })
 
 test('reconstructs exact drill-down identities from a compact selector', () => {

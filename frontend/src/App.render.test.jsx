@@ -21,7 +21,7 @@ const devUser = {
   workspace_id: 'shared-workspace',
   login: 'shared-workspace',
   username: 'shared-workspace',
-  roles: ['engineer', 'manager', 'viewer'],
+  roles: ['engineer', 'stakeholder', 'viewer'],
   auth_method: 'dev_local',
   is_admin: false,
 }
@@ -29,7 +29,7 @@ const adminUser = {
   ...devUser,
   login: 'admin',
   username: 'admin',
-  roles: ['admin', 'curator', 'manager', 'engineer', 'viewer'],
+  roles: ['admin', 'curator', 'stakeholder', 'engineer', 'viewer'],
   auth_method: 'admin_shared',
   is_admin: true,
 }

@@ -23,7 +23,7 @@ vi.mock('../auth', () => ({
   }),
 }))
 
-const SELECTED_SIGNATURE = 'selected-manager-signature'
+const SELECTED_SIGNATURE = 'selected-stakeholder-signature'
 const CLUSTER_COUNT = 40
 
 function cluster(index) {
@@ -52,7 +52,7 @@ function EngineerStateHarness({ onRender }) {
       jobId="job-1"
       drillDown={{
         signature: SELECTED_SIGNATURE,
-        label: 'Selected Manager failure',
+        label: 'Selected Stakeholders failure',
         attempt_ids: [],
         unit_ids: [],
       }}
@@ -65,7 +65,7 @@ function EngineerStateHarness({ onRender }) {
   )
 }
 
-describe('Engineer Manager drill-down rendering', () => {
+describe('Engineer Stakeholders drill-down rendering', () => {
   beforeEach(() => {
     apiMocks.units.mockReset().mockResolvedValue({ units: [], run_count: 0 })
     apiMocks.clusters.mockReset().mockResolvedValue({

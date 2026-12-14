@@ -3,7 +3,7 @@
 Co-Trace is a browser-based dashboard for manufacturing FTRunner logs. It parses uploaded log folders, files, or root-level zip archives and presents two views:
 
 - **Engineer**: triage worklist and signature-keyed failure clusters, search/sort/pagination, per-unit inspection with retry-vs-final-pass comparison, structured RCA (confidence, category, owner, risk, next action) linked to its log evidence, feedback, investigation actions, and redacted debug-packet export.
-- **Manager**: scoped filtering, first-pass yield vs. attempts, yield trend, signature Pareto, station/tester and lot breakdowns, retest burden, qualified baseline comparison against prior batches, clickable drill-down into Engineer, and shift-review report export.
+- **Stakeholders**: scoped filtering, first-pass yield vs. attempts, yield trend, signature Pareto, station/tester and lot breakdowns, retest burden, qualified baseline comparison against prior batches, clickable drill-down into Engineer, and shift-review report export.
 
 The app opens Home without sign-in. All visitors share newly created batches, feedback, and actions. Recent batches can be reopened, and explicit investigation URLs are restored after a page refresh. Browser filters and drafts are still local to each browser, not live-synchronized across users.
 
@@ -26,8 +26,8 @@ The current component, request-flow, and data-lifecycle reference is [architectu
 - Comparisons select only earlier, non-duplicate, non-overlapping batches with the same effective product scope. Current time filters do not get replayed onto the baseline period.
 - Reused diagnoses distinguish currently available source references from evidence consumed when the diagnosis was generated.
 - Investigation action updates are bound to their job, and unreadable or unwritable action storage fails closed without replacing audit data.
-- Refresh, Back/Forward, and explicit investigation links restore compact authorized context, including running jobs and Manager drill-downs larger than 1,000 attempts.
-- Manager places scope and primary metrics before comparison/action editing. CSV and print exports use one immutable scoped snapshot and distinguish assignees from non-personal shared actor labels.
+- Refresh, Back/Forward, and explicit investigation links restore compact authorized context, including running jobs and Stakeholders drill-downs larger than 1,000 attempts.
+- Stakeholders places scope and primary metrics before comparison/action editing. CSV and print exports use one immutable scoped snapshot and distinguish assignees from non-personal shared actor labels.
 - Engineer detail offers Back at every width, returns focus to the queue, retains feedback/action drafts during ordinary navigation, and preserves log search after reference navigation.
 
 Optional manual baseline selection, global queue shortcuts, expanded family-action authoring, action-age sorting, and copy-summary controls remain deferred. Human representative-user validation and manual PDF pagination review remain release gates.
@@ -251,6 +251,6 @@ frontend/src/
 - DebugLog excerpt anchors and character budget may need tuning as more product families are validated.
 - Per-product JSON artifacts are removed by default after processing; disable `CLEANUP_JOB_WORKDIR_AFTER_RUN` to inspect them.
 - In-job diagnosis reuse is keyed by normalized failure signature, not product or full evidence. Disk keys include product/context and selected knowledge/acronym metadata, but do not independently hash every retrieved family-level section or playbook. Do not assume every knowledge edit invalidates all affected results; use explicit reanalysis where needed.
-- Manager first/latest metrics describe the observed, filtered attempts in an uploaded batch, not lifetime manufacturing yield. Missing or incomparable timestamps can make chronology-dependent metrics unavailable.
+- Stakeholders first/latest metrics describe the observed, filtered attempts in an uploaded batch, not lifetime manufacturing yield. Missing or incomparable timestamps can make chronology-dependent metrics unavailable.
 - Background processing and knowledge-upload progress are process-local, not a durable distributed queue. Batch state can be reopened, but interrupted running jobs restore as errors rather than resuming.
 - Shared workspace access does not provide per-person authorization or reliable individual audit attribution. Do not expose it publicly. Legacy private batches are not automatically migrated.

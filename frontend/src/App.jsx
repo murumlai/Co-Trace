@@ -4,7 +4,7 @@ import { AuthProvider, useAuth } from './auth'
 import AdminDialog from './components/AdminDialog'
 import Home from './pages/Home'
 import Engineer from './pages/Engineer'
-import Manager from './pages/Manager'
+import Stakeholders from './pages/Stakeholders'
 import Knowledge from './pages/Knowledge'
 import About from './pages/About'
 import RecentBatches from './components/RecentBatches'
@@ -12,7 +12,7 @@ import { debugLog, log } from './logger'
 import { monitorJob } from './jobMonitoring'
 import {
   DEFAULT_ENGINEER_VIEW_STATE,
-  DEFAULT_MANAGER_SCOPE,
+  DEFAULT_STAKEHOLDER_SCOPE,
   loadWorkspaceState,
   resolveDrillDownSelection,
   saveWorkspaceState,
@@ -22,7 +22,7 @@ import {
 const TABS = [
   ['home', 'Home'],
   ['engineer', 'Engineer'],
-  ['manager', 'Manager'],
+  ['stakeholders', 'Stakeholders'],
   ['knowledge', 'Knowledge'],
   ['about', 'About'],
 ]
@@ -67,7 +67,7 @@ function Shell() {
   const [engineerViewState, setEngineerViewState] = useState({ ...DEFAULT_ENGINEER_VIEW_STATE })
   const [engineerFeedbackDrafts, setEngineerFeedbackDrafts] = useState({})
   const [engineerActionDrafts, setEngineerActionDrafts] = useState({})
-  const [managerScope, setManagerScope] = useState({ ...DEFAULT_MANAGER_SCOPE })
+  const [stakeholderScope, setStakeholderScope] = useState({ ...DEFAULT_STAKEHOLDER_SCOPE })
   const [knowledgeReview, setKnowledgeReview] = useState(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
@@ -123,18 +123,18 @@ function Shell() {
     if (workspaceOwner.current === username) return
     workspaceOwner.current = username
     const savedView = localStorage.getItem(preferredViewKey(username))
-    setPreferredResultsView(savedView === 'manager' ? 'manager' : 'engineer')
+    setPreferredResultsView(savedView === 'stakeholders' ? 'stakeholders' : 'engineer')
     const restored = loadWorkspaceState(sessionStorage, username, window.location.search)
     if (!window.location.search) {
       restored.tab = 'home'
       restored.jobId = null
       restored.drillDown = null
       restored.engineer = { ...DEFAULT_ENGINEER_VIEW_STATE }
-      restored.managerScope = { ...DEFAULT_MANAGER_SCOPE }
+      restored.stakeholderScope = { ...DEFAULT_STAKEHOLDER_SCOPE }
     }
     setTab(restored.tab)
     setEngineerViewState(restored.engineer)
-    setManagerScope(restored.managerScope)
+    setStakeholderScope(restored.stakeholderScope)
     setEngineerDrillDown(restored.drillDown)
     setRestoreCandidateId(restored.jobId)
     setWorkspaceReady(true)
@@ -148,13 +148,13 @@ function Shell() {
       tab,
       jobId: jobId || activeJobId || restoreCandidateId,
       engineer: engineerViewState,
-      managerScope,
+      stakeholderScope,
       drillDown: engineerDrillDown,
     }
     saveWorkspaceState(sessionStorage, username, workspace)
     const search = workspaceSearch(workspace, window.location.search)
     window.history.replaceState(null, '', `${window.location.pathname}${search}${window.location.hash}`)
-  }, [activeJobId, engineerDrillDown, engineerViewState, isAuthed, jobId, managerScope, restoreCandidateId, restoringWorkspace, tab, username, workspaceReady])
+  }, [activeJobId, engineerDrillDown, engineerViewState, isAuthed, jobId, stakeholderScope, restoreCandidateId, restoringWorkspace, tab, username, workspaceReady])
 
   const drillDownDescriptorKey = JSON.stringify({
     attempt_id: engineerDrillDown?.attempt_id,
@@ -164,7 +164,7 @@ function Shell() {
     lot_id: engineerDrillDown?.lot_id,
     exact: engineerDrillDown?.exact,
   })
-  const managerScopeKey = JSON.stringify(managerScope)
+  const stakeholderScopeKey = JSON.stringify(stakeholderScope)
 
   useEffect(() => {
     if (!jobId || !engineerDrillDown || engineerDrillDown.exact) return undefined
@@ -177,7 +177,7 @@ function Shell() {
       return undefined
     }
 
-    api.manager(jobId, managerScope).then(
+    api.stakeholders(jobId, stakeholderScope).then(
       (data) => {
         if (active) setEngineerDrillDown(resolveDrillDownSelection(data, descriptor))
       },
@@ -192,7 +192,7 @@ function Shell() {
     return () => {
       active = false
     }
-  }, [drillDownDescriptorKey, jobId, managerScopeKey])
+  }, [drillDownDescriptorKey, jobId, stakeholderScopeKey])
 
   useEffect(() => {
     if (!workspaceReady || !isAuthed || !username) return undefined
@@ -200,7 +200,7 @@ function Shell() {
       const restored = loadWorkspaceState(sessionStorage, username, window.location.search, { navigation: true })
       setTab(restored.tab)
       setEngineerViewState((current) => ({ ...current, ...restored.engineer }))
-      setManagerScope(restored.managerScope)
+      setStakeholderScope(restored.stakeholderScope)
       setEngineerDrillDown(restored.drillDown)
       const currentJobId = jobId || restoreCandidateId
       if (restored.jobId && restored.jobId !== currentJobId) {
@@ -233,7 +233,7 @@ function Shell() {
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
     setEngineerActionDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     setWarnings(jobWarnings)
     setTab(preferredResultsView)
     loadRecentJobs({ replace: true })
@@ -450,7 +450,7 @@ function Shell() {
   }
 
   const setResultsViewPreference = (nextView) => {
-    const value = nextView === 'manager' ? 'manager' : 'engineer'
+    const value = nextView === 'stakeholders' ? 'stakeholders' : 'engineer'
     setPreferredResultsView(value)
     localStorage.setItem(preferredViewKey(username), value)
   }
@@ -459,13 +459,13 @@ function Shell() {
     setEngineerDrillDown(null)
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     setRestoreCandidateId(job.job_id)
     navigateToTab(preferredResultsView, {
       jobId: job.job_id,
       drillDown: null,
       engineer: DEFAULT_ENGINEER_VIEW_STATE,
-      managerScope: DEFAULT_MANAGER_SCOPE,
+      stakeholderScope: DEFAULT_STAKEHOLDER_SCOPE,
     })
     await restoreWorkspaceJob(job.job_id)
   }
@@ -474,7 +474,7 @@ function Shell() {
     tab,
     jobId: jobId || activeJobId || restoreCandidateId,
     engineer: engineerViewState,
-    managerScope,
+    stakeholderScope,
     drillDown: engineerDrillDown,
     ...overrides,
   })
@@ -503,12 +503,12 @@ function Shell() {
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
     setEngineerActionDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     navigateToTab('home', {
       jobId: null,
       drillDown: null,
       engineer: DEFAULT_ENGINEER_VIEW_STATE,
-      managerScope: DEFAULT_MANAGER_SCOPE,
+      stakeholderScope: DEFAULT_STAKEHOLDER_SCOPE,
     })
   }
 
@@ -823,7 +823,7 @@ function Shell() {
             jobId={jobId}
             drillDown={engineerDrillDown}
             onClearDrillDown={() => setEngineerDrillDown(null)}
-            onReturnToManager={() => navigateToTab('manager')}
+            onReturnToStakeholders={() => navigateToTab('stakeholders')}
             onReviewKnowledge={openKnowledgeReview}
             initialViewState={engineerViewState}
             onViewStateChange={setEngineerViewState}
@@ -833,12 +833,12 @@ function Shell() {
             onActionDraftsChange={setEngineerActionDrafts}
           />
         )}
-        {tab === 'manager' && (
-          <Manager
+        {tab === 'stakeholders' && (
+          <Stakeholders
             jobId={jobId}
             onDrillDown={openEngineerDrillDown}
-            scope={managerScope}
-            onScopeChange={setManagerScope}
+            scope={stakeholderScope}
+            onScopeChange={setStakeholderScope}
           />
         )}
         {tab === 'knowledge' && (

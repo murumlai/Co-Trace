@@ -21,7 +21,7 @@ from app.auth import (
     ROLE_ADMIN,
     ROLE_CURATOR,
     ROLE_ENGINEER,
-    ROLE_MANAGER,
+    ROLE_STAKEHOLDER,
     ROLE_VIEWER,
     SessionLifecycleStore,
     effective_session_ttl,
@@ -98,16 +98,16 @@ class TestGroupRoleMapper:
         mapper = GroupRoleMapper({
             ROLE_VIEWER: ["CoTrace-Viewers"],
             ROLE_ENGINEER: ["AGS_COTRACE_ENG"],
-            ROLE_MANAGER: ["guid-manager-001"],
+            ROLE_STAKEHOLDER: ["guid-stakeholder-001"],
             ROLE_CURATOR: ["CoTrace-Curators"],
             ROLE_ADMIN: ["AMR\\CoTrace-Admins"],
         })
         roles = mapper.map_groups([
             "amr\\ags_cotrace_eng",
-            "GUID-MANAGER-001",
+            "GUID-STAKEHOLDER-001",
             "AMR\\CoTrace-Admins",
         ])
-        assert roles == (ROLE_ADMIN, ROLE_MANAGER, ROLE_ENGINEER)
+        assert roles == (ROLE_ADMIN, ROLE_STAKEHOLDER, ROLE_ENGINEER)
 
     def test_unmapped_groups_fail_closed_with_no_roles(self):
         mapper = GroupRoleMapper({
@@ -123,7 +123,7 @@ class TestGroupRoleMapper:
         monkeypatch.setattr(settings, "RBAC_GROUP_CURATOR", ["AGS-Curators"])
         monkeypatch.setattr(settings, "RBAC_GROUP_VIEWER", ["AGS-Viewers"])
         monkeypatch.setattr(settings, "RBAC_GROUP_ENGINEER", [])
-        monkeypatch.setattr(settings, "RBAC_GROUP_MANAGER", [])
+        monkeypatch.setattr(settings, "RBAC_GROUP_STAKEHOLDER", [])
         monkeypatch.setattr(settings, "RBAC_GROUP_ADMIN", [])
         assert map_groups_to_roles(["INTEL\\AGS-Curators"]) == (ROLE_CURATOR,)
 
@@ -540,19 +540,19 @@ class TestEntraOidcIdentityProvider:
                 headers={"kid": "entra-kid-1"},
             )
 
-        # 1. Engineer + prefixed Manager App Roles succeed with no groups claim at all (no 200-group overage).
+        # 1. Engineer + prefixed Stakeholder App Roles succeed with no groups claim at all (no 200-group overage).
         provider = EntraOidcIdentityProvider(
             role_mapper=GroupRoleMapper({}),
             jwks_fetcher=lambda _url: jwks,
             token_exchanger=lambda _u, _f: {
-                "id_token": sign_with_app_roles(["engineer", "CoTrace.Manager", "UnknownRole"], ["pwd"])
+                "id_token": sign_with_app_roles(["engineer", "CoTrace.Stakeholder", "UnknownRole"], ["pwd"])
             },
         )
         url, tx_cookie = provider.build_login_redirect("/")
         qs = parse_qs(urlsplit(url).query)
         nonce_holder["nonce"] = qs["nonce"][0]
         user, _token, _ret = provider.handle_callback(code="c1", state=qs["state"][0], tx_cookie=tx_cookie)
-        assert user.roles == (ROLE_MANAGER, ROLE_ENGINEER)
+        assert user.roles == (ROLE_STAKEHOLDER, ROLE_ENGINEER)
 
         # 2. Privileged App Role (CoTrace.Admin) without MFA still fails closed with 403.
         priv_provider = EntraOidcIdentityProvider(
@@ -746,9 +746,9 @@ class TestSessionLifecycleAndAdminHardening:
 
 
 class TestCrossUserIsolationAndRoleMatrix:
-    """Commit 1.4: per-user ownership, Manager product scoping, and 5-role route matrix."""
+    """Commit 1.4: per-user ownership, Stakeholder product scoping, and 5-role route matrix."""
 
-    def test_cross_user_isolation_and_manager_product_scope(self, tmp_path):
+    def test_cross_user_isolation_and_stakeholder_product_scope(self, tmp_path):
         from app.dependencies import get_registry
         from app.job_registry import JobRegistry
         from app.main import app as fastapi_app, get_rate_limiter
@@ -774,18 +774,18 @@ class TestCrossUserIsolationAndRoleMatrix:
 
         alice = AuthenticatedUser(login="alice", subject_id="sub-alice", roles=(ROLE_ENGINEER,), auth_method="iis_headers", auth_time=int(time.time()))
         bob = AuthenticatedUser(login="bob", subject_id="sub-bob", roles=(ROLE_ENGINEER,), auth_method="iis_headers", auth_time=int(time.time()))
-        mgr_scoped = AuthenticatedUser(
-            login="mgr1",
-            subject_id="sub-mgr1",
-            roles=(ROLE_MANAGER,),
+        stk_scoped = AuthenticatedUser(
+            login="stk1",
+            subject_id="sub-stk1",
+            roles=(ROLE_STAKEHOLDER,),
             auth_method="iis_headers",
             auth_time=int(time.time()),
             authorized_products=("PROD_A",),
         )
-        mgr_unscoped = AuthenticatedUser(
-            login="mgr2",
-            subject_id="sub-mgr2",
-            roles=(ROLE_MANAGER,),
+        stk_unscoped = AuthenticatedUser(
+            login="stk2",
+            subject_id="sub-stk2",
+            roles=(ROLE_STAKEHOLDER,),
             auth_method="iis_headers",
             auth_time=int(time.time()),
             authorized_products=("PROD_OTHER",),
@@ -810,31 +810,31 @@ class TestCrossUserIsolationAndRoleMatrix:
                 ("GET", "/api/jobs/job-user-a/debug-packet?unit_id=u1"),
                 ("POST", "/api/jobs/job-user-a/stop"),
                 ("POST", "/api/jobs/job-user-a/units/u1/reanalyze"),
-                ("GET", "/api/jobs/job-user-a/manager"),
+                ("GET", "/api/jobs/job-user-a/stakeholders"),
                 ("GET", "/api/jobs/job-user-a/feedback"),
                 ("GET", "/api/jobs/job-user-a/actions"),
             ):
                 assert client.request(method, path).status_code == 404, f"Bob unexpectedly accessed {method} {path}"
 
-            # Unscoped Manager cannot see Alice's job
-            fastapi_app.dependency_overrides[require_user] = lambda: mgr_unscoped
+            # Unscoped Stakeholder cannot see Alice's job
+            fastapi_app.dependency_overrides[require_user] = lambda: stk_unscoped
             assert client.get("/api/jobs").json()["items"] == []
-            assert client.get("/api/jobs/job-user-a/manager").status_code == 404
+            assert client.get("/api/jobs/job-user-a/stakeholders").status_code == 404
 
-            # Scoped Manager sees ONLY PROD_A records, never PROD_SECRET
-            fastapi_app.dependency_overrides[require_user] = lambda: mgr_scoped
+            # Scoped Stakeholder sees ONLY PROD_A records, never PROD_SECRET
+            fastapi_app.dependency_overrides[require_user] = lambda: stk_scoped
             assert [j["job_id"] for j in client.get("/api/jobs").json()["items"]] == ["job-user-a"]
             units_resp = client.get("/api/jobs/job-user-a/units")
             assert units_resp.status_code == 200
             assert units_resp.json()["run_count"] == 1
-            mgr_resp = client.get("/api/jobs/job-user-a/manager")
-            assert mgr_resp.status_code == 200
-            assert mgr_resp.json()["scope"]["attempt_ids"] == ["u1"]
-            # Even explicit query for PROD_SECRET is stripped by manager scope
-            mgr_secret = client.get("/api/jobs/job-user-a/manager?product=PROD_SECRET")
-            assert mgr_secret.status_code == 200
-            assert mgr_secret.json()["scope"]["attempt_ids"] == []
-            # Manager cannot export debug-packet or stop Alice's job
+            stk_resp = client.get("/api/jobs/job-user-a/stakeholders")
+            assert stk_resp.status_code == 200
+            assert stk_resp.json()["scope"]["attempt_ids"] == ["u1"]
+            # Even explicit query for PROD_SECRET is stripped by stakeholder scope
+            stk_secret = client.get("/api/jobs/job-user-a/stakeholders?product=PROD_SECRET")
+            assert stk_secret.status_code == 200
+            assert stk_secret.json()["scope"]["attempt_ids"] == []
+            # Stakeholder cannot export debug-packet or stop Alice's job
             assert client.get("/api/jobs/job-user-a/debug-packet?unit_id=u1").status_code == 403
             assert client.post("/api/jobs/job-user-a/stop").status_code == 403
         finally:
@@ -859,7 +859,7 @@ class TestCrossUserIsolationAndRoleMatrix:
             job.records = [UnitRecord(unit_id="u1", serial_number="SN1", result="FAIL", product_code="P1", error_code="E1", signature="0123456789abcdef")]
             return AuthenticatedUser(login=role, subject_id=sub, roles=(role,), auth_method="entra_oidc", auth_time=now)
 
-        users = {r: make_user(r) for r in (ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)}
+        users = {r: make_user(r) for r in (ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)}
         playbook_body = {
             "product_code": "P1",
             "log_signature": "0123456789abcdef",

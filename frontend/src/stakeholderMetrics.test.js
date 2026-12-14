@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { additionalAttemptMetric, firstObservedPassMetric, formatRate, latestObservedYieldMetric, latestOutcomeTotal } from './managerMetrics.js'
+import { additionalAttemptMetric, firstObservedPassMetric, formatRate, latestObservedYieldMetric, latestOutcomeTotal } from './stakeholderMetrics.js'
 
 test('formats a first-observed pass rate with its unit denominator', () => {
   assert.deepEqual(firstObservedPassMetric({ fpy: 75, fpy_pass: 3, fpy_total: 4 }), {

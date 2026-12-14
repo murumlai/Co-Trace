@@ -93,7 +93,7 @@ export function AuthProvider({ children }) {
         updateUser({
           ...currentUser,
           is_admin: false,
-          roles: ['engineer', 'manager', 'viewer'],
+          roles: ['engineer', 'stakeholder', 'viewer'],
           auth_method: 'dev_local',
         })
         setNotice('Admin access is no longer available. Open Admin to sign in again.')
@@ -172,7 +172,7 @@ export function AuthProvider({ children }) {
       canUpload: canMutateEngineer,
       canMutateEngineer,
       canExportDebugPacket: canMutateEngineer,
-      canViewComparison: hasAnyRole('manager', 'engineer', 'admin'),
+      canViewComparison: hasAnyRole('stakeholder', 'engineer', 'admin'),
       canCurateKnowledge,
       canPurgeCache,
       canDeleteKnowledgePack: isAdmin,

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { installApiFixture, managerView } from './apiFixture'
+import { installApiFixture, stakeholderView } from './apiFixture'
 
 const UNIT_COUNT = 1200
 const RETRY_COUNT = 100
@@ -51,19 +51,19 @@ function largeUnits() {
   })
 }
 
-function largeManagerView() {
+function largeStakeholderView() {
   const attemptIds = Array.from({ length: ATTEMPT_COUNT }, (_, index) => `attempt-${String(index).padStart(4, '0')}`)
   return {
-    ...managerView,
+    ...stakeholderView,
     batch: {
-      ...managerView.batch,
+      ...stakeholderView.batch,
       display_name: 'Synthetic 1300-attempt batch',
       included_run_count: ATTEMPT_COUNT,
       discovered_run_count: ATTEMPT_COUNT,
       product_codes: Array.from({ length: 8 }, (_, index) => `P${index + 1}`),
     },
     summary: {
-      ...managerView.summary,
+      ...stakeholderView.summary,
       total_runs: ATTEMPT_COUNT,
       failed_attempts: 200,
       unique_units: UNIT_COUNT,
@@ -80,7 +80,7 @@ function largeManagerView() {
       additional_attempt_share: 7.69,
     },
     scope: {
-      ...managerView.scope,
+      ...stakeholderView.scope,
       selected_attempt_count: ATTEMPT_COUNT,
       attempt_ids: attemptIds,
       unit_ids: Array.from({ length: UNIT_COUNT }, (_, index) => `SERIAL-${String(index).padStart(5, '0')}-LONG-IDENTIFIER`),
@@ -127,7 +127,7 @@ function largeManagerView() {
 
 test('records representative large-batch behavior', async ({ page }, testInfo) => {
   const units = largeUnits()
-  const manager = largeManagerView()
+  const stakeholders = largeStakeholderView()
   const fixture = await installApiFixture(page, new Map([
     ['GET /api/jobs/synthetic-job/units', { units, run_count: ATTEMPT_COUNT }],
     ['GET /api/jobs/synthetic-job/clusters', {
@@ -139,12 +139,12 @@ test('records representative large-batch behavior', async ({ page }, testInfo) =
         affected_serials: [`SERIAL-${index}`],
       })),
     }],
-    ['GET /api/jobs/synthetic-job/manager', manager],
+    ['GET /api/jobs/synthetic-job/stakeholders', stakeholders],
   ]))
   const runs = []
   let engineerRows = 0
   let engineerDomNodes = 0
-  let managerDomNodes = 0
+  let stakeholdersDomNodes = 0
   for (let run = 1; run <= 3; run += 1) {
     const started = Date.now()
     await page.goto('/?job=synthetic-job&tab=engineer')
@@ -154,11 +154,11 @@ test('records representative large-batch behavior', async ({ page }, testInfo) =
     engineerRows = await page.locator('tbody > tr').count()
     engineerDomNodes = await page.locator('*').count()
 
-    const managerStarted = Date.now()
-    await page.getByRole('button', { name: 'Manager', exact: true }).click()
+    const stakeholdersStarted = Date.now()
+    await page.getByRole('button', { name: 'Stakeholders', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Synthetic 1300-attempt batch' })).toBeVisible()
-    const managerReadyMs = Date.now() - managerStarted
-    managerDomNodes = await page.locator('*').count()
+    const stakeholdersReadyMs = Date.now() - stakeholdersStarted
+    stakeholdersDomNodes = await page.locator('*').count()
 
     const reportStarted = Date.now()
     const downloadStarted = page.waitForEvent('download')
@@ -167,7 +167,7 @@ test('records representative large-batch behavior', async ({ page }, testInfo) =
     runs.push({
       run,
       engineerReadyMs,
-      managerReadyMs,
+      stakeholdersReadyMs,
       reportGenerationMs: Date.now() - reportStarted,
     })
   }
@@ -179,11 +179,11 @@ test('records representative large-batch behavior', async ({ page }, testInfo) =
     viewport: page.viewportSize(),
     units: UNIT_COUNT,
     attempts: ATTEMPT_COUNT,
-    managerPayloadBytes: Buffer.byteLength(JSON.stringify(manager)),
+    stakeholdersPayloadBytes: Buffer.byteLength(JSON.stringify(stakeholders)),
     runs,
     engineerRows,
     engineerDomNodes,
-    managerDomNodes,
+    stakeholdersDomNodes,
     usedHeapBytes,
   }
   const evidenceDirectory = path.resolve('test-results/evidence')

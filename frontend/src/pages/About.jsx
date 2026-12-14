@@ -14,7 +14,7 @@ const FEATURES = [
   {
     icon: '📊',
     title: 'Yield and drill-down',
-    body: 'Review first-pass yield, trends, signature-keyed Pareto failures, stations, and lots. Manager selections open the exact affected units in Engineer view.',
+    body: 'Review first-pass yield, trends, signature-keyed Pareto failures, stations, and lots. Stakeholders selections open the exact affected units in Engineer view.',
   },
   {
     icon: '◈',

@@ -3,7 +3,7 @@ const sharedUser = {
   workspace_id: 'shared-workspace',
   login: 'shared-workspace',
   username: 'shared-workspace',
-  roles: ['engineer', 'manager', 'viewer'],
+  roles: ['engineer', 'stakeholder', 'viewer'],
   auth_method: 'dev_local',
   is_admin: false,
 }
@@ -17,7 +17,7 @@ const completedJob = {
   unit_count: 0,
 }
 
-export const managerView = {
+export const stakeholderView = {
   batch: {
     display_name: completedJob.display_name,
     product_codes: [],
@@ -60,7 +60,7 @@ const defaultResponses = new Map([
       ...sharedUser,
       login: 'admin',
       username: 'admin',
-      roles: ['admin', 'curator', 'manager', 'engineer', 'viewer'],
+      roles: ['admin', 'curator', 'stakeholder', 'engineer', 'viewer'],
       auth_method: 'admin_shared',
       is_admin: true,
     },
@@ -79,7 +79,7 @@ const defaultResponses = new Map([
   ['GET /api/jobs/synthetic-job/clusters', { clusters: [] }],
   ['GET /api/jobs/synthetic-job/feedback', { entries: [] }],
   ['GET /api/jobs/synthetic-job/actions', { entries: [] }],
-  ['GET /api/jobs/synthetic-job/manager', managerView],
+  ['GET /api/jobs/synthetic-job/stakeholders', stakeholderView],
   ['GET /api/jobs/synthetic-job/comparison', {
     available: false,
     reason: 'No earlier comparable batch',

@@ -155,11 +155,11 @@ class Settings:
     AUTH_MODE: str = os.getenv("AUTH_MODE", "dev_local").strip().lower()
     RBAC_GROUP_VIEWER: list[str] = _env_csv("RBAC_GROUP_VIEWER")
     RBAC_GROUP_ENGINEER: list[str] = _env_csv("RBAC_GROUP_ENGINEER")
-    RBAC_GROUP_MANAGER: list[str] = _env_csv("RBAC_GROUP_MANAGER")
+    RBAC_GROUP_STAKEHOLDER: list[str] = _env_csv("RBAC_GROUP_STAKEHOLDER")
     RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
     RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
-    # Optional manager product-scope map: "group_or_login=PROD1,PROD2;other=PROD3"
-    RBAC_MANAGER_PRODUCT_SCOPES: str = os.getenv("RBAC_MANAGER_PRODUCT_SCOPES", "").strip()
+    # Optional stakeholder product-scope map: "group_or_login=PROD1,PROD2;other=PROD3"
+    RBAC_STAKEHOLDER_PRODUCT_SCOPES: str = os.getenv("RBAC_STAKEHOLDER_PRODUCT_SCOPES", "").strip()
 
     # --- IIS Windows Integrated Auth (AUTH_MODE=iis_headers) ---
     IIS_PROXY_SHARED_SECRET: str = os.getenv("IIS_PROXY_SHARED_SECRET", "").strip()

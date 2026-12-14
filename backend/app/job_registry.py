@@ -312,7 +312,7 @@ class JobRegistry:
         limit: int,
         before: tuple[float, str] | None = None,
     ) -> tuple[list[Job], bool]:
-        """Return own jobs plus (for scoped Managers) cross-user jobs matching authorized products."""
+        """Return own jobs plus (for scoped Stakeholders) cross-user jobs matching authorized products."""
         product_scope = {str(p).strip().upper() for p in allowed_products if str(p).strip()}
         if not product_scope:
             return self.list_owned(owner_id, limit=limit, before=before)

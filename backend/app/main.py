@@ -1,4 +1,4 @@
-"""FastAPI app: auth, upload, job status, engineer & manager views, static serving.
+"""FastAPI app: auth, upload, job status, engineer & stakeholders views, static serving.
 
 Phase 7 (SOLID refactor): routes depend on abstract service providers from
 ``dependencies.py`` rather than importing concrete module globals directly.
@@ -32,7 +32,7 @@ from .auth import (
     ROLE_ADMIN,
     ROLE_CURATOR,
     ROLE_ENGINEER,
-    ROLE_MANAGER,
+    ROLE_STAKEHOLDER,
     ROLE_VIEWER,
     effective_session_ttl,
     get_auth,
@@ -414,7 +414,7 @@ def _get_owned_job(job_id: str, user: AuthenticatedUser, reg: Any) -> Any:
 def _get_readable_job(job_id: str, user: AuthenticatedUser, reg: Any) -> tuple[Any, list[Any], bool]:
     """Return ``(job, visible_records, is_cross_user_scoped)`` enforcing strict isolation.
 
-    Owners see their full job. Managers with configured ``authorized_products``
+    Owners see their full job. Stakeholders with configured ``authorized_products``
     may read cross-user jobs strictly filtered to their authorized product codes.
     """
     job = reg.get(job_id)
@@ -422,7 +422,7 @@ def _get_readable_job(job_id: str, user: AuthenticatedUser, reg: Any) -> tuple[A
         raise HTTPException(404, "Job not found")
     if job.owner_id == user.subject_id:
         return job, job.records, False
-    if user.has_role(ROLE_MANAGER) and user.authorized_products:
+    if user.has_role(ROLE_STAKEHOLDER) and user.authorized_products:
         allowed = set(user.authorized_products)
         if job_product_codes(job).intersection(allowed):
             scoped_records = [
@@ -530,7 +530,7 @@ def _batch_display_name(paths: list[str], files: list[UploadFile], job_id: str) 
 @app.get("/api/jobs/{job_id}/status")
 def job_status(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
     job, _records, _scoped = _get_readable_job(job_id, user, reg)
@@ -559,11 +559,11 @@ def _decode_job_cursor(cursor: str | None) -> tuple[float, str] | None:
 def list_jobs(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> JobListResponse:
     before = _decode_job_cursor(cursor)
-    if user.has_role(ROLE_MANAGER) and user.authorized_products and hasattr(reg, "list_accessible"):
+    if user.has_role(ROLE_STAKEHOLDER) and user.authorized_products and hasattr(reg, "list_accessible"):
         jobs, has_more = reg.list_accessible(
             user.subject_id,
             allowed_products=user.authorized_products,
@@ -618,7 +618,7 @@ def stop_job(
 def units(
     job_id: str,
     request: Request,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
     _job, records, scoped = _get_readable_job(job_id, user, reg)
@@ -645,7 +645,7 @@ def units(
 @app.get("/api/jobs/{job_id}/clusters")
 def clusters(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
     _job, records, _scoped = _get_readable_job(job_id, user, reg)
@@ -686,7 +686,7 @@ def debug_packet(
 @app.get("/api/jobs/{job_id}/feedback")
 def list_feedback(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_feedback_store),
 ) -> dict:
@@ -742,7 +742,7 @@ def create_feedback(
 @app.get("/api/jobs/{job_id}/actions")
 def list_investigation_actions(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
@@ -935,10 +935,10 @@ def clear_job_cache(
 
 
 # --------------------------------------------------------------------------
-# Manager view
+# Stakeholders view
 # --------------------------------------------------------------------------
-@app.get("/api/jobs/{job_id}/manager")
-def manager(
+@app.get("/api/jobs/{job_id}/stakeholders")
+def stakeholders(
     job_id: str,
     request: Request,
     product: list[str] = Query(default=[]),
@@ -946,7 +946,7 @@ def manager(
     station: list[str] = Query(default=[]),
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
     job, records, is_cross_user = _get_readable_job(job_id, user, reg)
@@ -954,7 +954,7 @@ def manager(
     if is_cross_user and not requested_products:
         requested_products = set(user.authorized_products)
     try:
-        view = aggregator.build_manager_view(
+        view = aggregator.build_stakeholder_view(
             records,
             product_codes=requested_products,
             lot_ids=set(lot),
@@ -970,14 +970,14 @@ def manager(
         action="job.view",
         resource_type="job",
         resource_id=job_id,
-        metadata={"view": "manager", "cross_user_scoped": is_cross_user},
+        metadata={"view": "stakeholders", "cross_user_scoped": is_cross_user},
     )
     view["batch"] = job.batch.model_dump()
     return view
 
 
 @app.get("/api/jobs/{job_id}/comparison")
-def manager_comparison(
+def stakeholder_comparison(
     job_id: str,
     product: list[str] = Query(default=[]),
     lot: list[str] = Query(default=[]),
@@ -986,11 +986,11 @@ def manager_comparison(
     end_time: str | None = Query(default=None),
     target_metric: str | None = Query(default=None),
     target_percent: float | None = Query(default=None, ge=0, le=100),
-    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_MANAGER, ROLE_ADMIN)),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
     job, _records, is_cross_user = _get_readable_job(job_id, user, reg)
-    allow_cross_owner = bool(user.has_role(ROLE_MANAGER) and user.authorized_products)
+    allow_cross_owner = bool(user.has_role(ROLE_STAKEHOLDER) and user.authorized_products)
     if allow_cross_owner and hasattr(reg, "list_accessible"):
         candidates, next_cursor = reg.list_accessible(
             user.subject_id,
@@ -1119,7 +1119,7 @@ def _uploaded_document_state(filename: str, store: Any) -> dict:
 
 @app.get("/api/knowledge")
 def knowledge_status(
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_knowledge_store),
 ) -> dict:
     return _knowledge_status(store)
@@ -1139,7 +1139,7 @@ def knowledge_upload_check(
 
 @app.get("/api/knowledge/scan")
 def knowledge_scan(
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_knowledge_store),  # noqa: ARG001
 ) -> dict:
     docs = parsing.scan_source_documents()
@@ -1162,7 +1162,7 @@ def knowledge_scan(
 @app.get("/api/knowledge/sections")
 def knowledge_sections(
     product: str | None = None,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_knowledge_store),
 ) -> dict:
     sections = store.iter_sections()
@@ -1174,7 +1174,7 @@ def knowledge_sections(
 @app.get("/api/knowledge/sections/{section_id}")
 def knowledge_section(
     section_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_knowledge_store),
 ) -> dict:
     for section in store.iter_sections():
@@ -1187,7 +1187,7 @@ def knowledge_section(
 def list_playbooks(
     product: str | None = None,
     status: str | None = None,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_playbook_store),
 ) -> dict:
     return {"entries": [
@@ -1261,7 +1261,7 @@ def retire_playbook(
 def list_acronyms(
     product: str | None = None,
     status: str | None = None,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     store: Any = Depends(get_acronym_glossary_store),
 ) -> dict:
     entries = store.list_entries(product_code=product, status=status)
@@ -1405,7 +1405,7 @@ async def knowledge_upload(
 @app.get("/api/knowledge/jobs/{job_id}")
 def knowledge_job(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
 ) -> dict:
     job = _knowledge_job_snapshot(job_id)
     if job is None:

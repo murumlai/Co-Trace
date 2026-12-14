@@ -337,7 +337,7 @@ export default function Home({ onStartBatch, onStopBatch, onResumeBatch, canUplo
         </h1>
         <p className="mt-3 text-muted max-w-xl mx-auto">
           Drop a folder of manufacturing logs, pick individual files, or upload a .zip
-          archive for large batches. The same batch powers both the Engineer and Manager views.
+          archive for large batches. The same batch powers both the Engineer and Stakeholders views.
         </p>
       </div>
 

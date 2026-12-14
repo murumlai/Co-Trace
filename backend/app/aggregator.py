@@ -1,4 +1,4 @@
-"""Manager Aggregator — pure computation over per-unit records. No LLM."""
+"""Stakeholders Aggregator — pure computation over per-unit records. No LLM."""
 from __future__ import annotations
 
 import hashlib
@@ -328,7 +328,7 @@ def compute_lot_comparison(records: list[UnitRecord]) -> list[dict]:
     return out
 
 
-def build_manager_view(
+def build_stakeholder_view(
     records: list[UnitRecord],
     *,
     product_codes: set[str] | None = None,

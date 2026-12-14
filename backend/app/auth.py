@@ -22,14 +22,14 @@ SHARED_WORKSPACE_ID = "shared-workspace"
 
 ROLE_VIEWER = "viewer"
 ROLE_ENGINEER = "engineer"
-ROLE_MANAGER = "manager"
+ROLE_STAKEHOLDER = "stakeholder"
 ROLE_CURATOR = "curator"
 ROLE_ADMIN = "admin"
 
 VALID_ROLES: frozenset[str] = frozenset({
     ROLE_VIEWER,
     ROLE_ENGINEER,
-    ROLE_MANAGER,
+    ROLE_STAKEHOLDER,
     ROLE_CURATOR,
     ROLE_ADMIN,
 })
@@ -37,7 +37,7 @@ PRIVILEGED_ROLES: frozenset[str] = frozenset({ROLE_CURATOR, ROLE_ADMIN})
 ROLE_PRIORITY: tuple[str, ...] = (
     ROLE_ADMIN,
     ROLE_CURATOR,
-    ROLE_MANAGER,
+    ROLE_STAKEHOLDER,
     ROLE_ENGINEER,
     ROLE_VIEWER,
 )
@@ -139,7 +139,7 @@ class GroupRoleMapper:
         return cls({
             ROLE_VIEWER: cfg.RBAC_GROUP_VIEWER,
             ROLE_ENGINEER: cfg.RBAC_GROUP_ENGINEER,
-            ROLE_MANAGER: cfg.RBAC_GROUP_MANAGER,
+            ROLE_STAKEHOLDER: cfg.RBAC_GROUP_STAKEHOLDER,
             ROLE_CURATOR: cfg.RBAC_GROUP_CURATOR,
             ROLE_ADMIN: cfg.RBAC_GROUP_ADMIN,
         })
@@ -188,8 +188,8 @@ def resolve_authorized_products(
     scope_spec: str | None = None,
     extra_products: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """Resolve authorized product codes for Manager cross-user scoping."""
-    raw = settings.RBAC_MANAGER_PRODUCT_SCOPES if scope_spec is None else scope_spec
+    """Resolve authorized product codes for Stakeholder cross-user scoping."""
+    raw = settings.RBAC_STAKEHOLDER_PRODUCT_SCOPES if scope_spec is None else scope_spec
     identities: set[str] = set()
     if login.strip():
         identities.add(login.strip().lower())
@@ -464,7 +464,7 @@ class WorkspaceAuth:
             github_id=SHARED_WORKSPACE_ID,
             subject_id=SHARED_WORKSPACE_ID,
             is_admin=True,
-            roles=(ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER),
+            roles=(ROLE_ADMIN, ROLE_CURATOR, ROLE_STAKEHOLDER, ROLE_ENGINEER, ROLE_VIEWER),
             auth_method="admin_shared",
             session_id=uuid.uuid4().hex,
             name="Administrator",

@@ -31,7 +31,7 @@ from .auth import (
     ROLE_ADMIN,
     ROLE_CURATOR,
     ROLE_ENGINEER,
-    ROLE_MANAGER,
+    ROLE_STAKEHOLDER,
     ROLE_PRIORITY,
     ROLE_VIEWER,
     SHARED_WORKSPACE_ID,
@@ -152,7 +152,7 @@ class DevLocalIdentityProvider:
                     and payload.get("login") == (settings.ADMIN_USERNAME or "admin")
                     and payload.get("is_admin") is True
                 ):
-                    roles = (ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER)
+                    roles = (ROLE_ADMIN, ROLE_CURATOR, ROLE_STAKEHOLDER, ROLE_ENGINEER, ROLE_VIEWER)
                     jti = payload.get("jti")
                     if jti and not self._store().touch_and_validate(
                         str(jti),
@@ -179,7 +179,7 @@ class DevLocalIdentityProvider:
             login=SHARED_WORKSPACE_ID,
             github_id=SHARED_WORKSPACE_ID,
             subject_id=SHARED_WORKSPACE_ID,
-            roles=(ROLE_ENGINEER, ROLE_MANAGER, ROLE_VIEWER),
+            roles=(ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_VIEWER),
             auth_method="dev_local",
             name="Shared workspace",
         )

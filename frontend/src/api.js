@@ -76,7 +76,7 @@ export const api = {
     request(`/api/jobs/${jobId}/actions/${actionId}`, { method: 'PATCH', body: payload }),
   reanalyze: (jobId, unitId) =>
     request(`/api/jobs/${jobId}/units/${unitId}/reanalyze`, { method: 'POST' }),
-  manager: (jobId, scope = {}) => {
+  stakeholders: (jobId, scope = {}) => {
     const params = new URLSearchParams()
     ;(scope.products || []).forEach((value) => params.append('product', value))
     ;(scope.lots || []).forEach((value) => params.append('lot', value))
@@ -84,7 +84,7 @@ export const api = {
     if (scope.startTime) params.set('start_time', scope.startTime)
     if (scope.endTime) params.set('end_time', scope.endTime)
     const query = params.toString()
-    return request(`/api/jobs/${jobId}/manager${query ? `?${query}` : ''}`)
+    return request(`/api/jobs/${jobId}/stakeholders${query ? `?${query}` : ''}`)
   },
   comparison: (jobId, scope = {}) => {
     const params = new URLSearchParams()

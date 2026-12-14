@@ -182,11 +182,11 @@ summary {
     box-shadow: none !important;
   }
 
-  .manager-print-details > summary {
+  .stakeholder-print-details > summary {
     display: none !important;
   }
 
-  .manager-print-details > :not(summary) {
+  .stakeholder-print-details > :not(summary) {
     display: block !important;
   }
 }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .aggregator import build_manager_view, filter_records
+from .aggregator import build_stakeholder_view, filter_records
 from .fingerprints import batch_fingerprint
 
 _METRICS = {
@@ -38,7 +38,7 @@ def compare_jobs(
         start_time=start_time,
         end_time=end_time,
     )
-    current_view = build_manager_view(
+    current_view = build_stakeholder_view(
         current_records,
         product_codes=products,
         lot_ids=lot_ids,
@@ -86,7 +86,7 @@ def compare_jobs(
         if current_attempt_ids.intersection(candidate_attempt_ids):
             rejection_reasons.add("overlap")
             continue
-        view = build_manager_view(
+        view = build_stakeholder_view(
             candidate_records,
             product_codes=products,
             lot_ids=lot_ids,
