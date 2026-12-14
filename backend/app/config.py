@@ -229,6 +229,11 @@ class Settings:
     AUDIT_LOG_FILE: str = os.getenv("AUDIT_LOG_FILE", os.path.join(WORK_DIR, "audit.jsonl"))
     AUDIT_SYSLOG_HOST: str = os.getenv("AUDIT_SYSLOG_HOST", "").strip()
     AUDIT_SYSLOG_PORT: int = int(os.getenv("AUDIT_SYSLOG_PORT", "514"))
+    REDACTION_EXTRA_PATTERNS_FILE: str = os.getenv("REDACTION_EXTRA_PATTERNS_FILE", "").strip()
+    DLP_EGRESS_GATE_ENABLED: bool = _env_flag("DLP_EGRESS_GATE_ENABLED", True)
+    AI_MAX_PROMPT_CHARS: int = int(
+        os.getenv("AI_MAX_PROMPT_CHARS", "12000" if os.getenv("ENVIRONMENT", "development").strip().lower() == "production" else "24000")
+    )
     ANALYSIS_CACHE_ENABLED: bool = _env_flag("ANALYSIS_CACHE_ENABLED", True)
     ANALYSIS_CACHE_FILE: str = os.getenv("ANALYSIS_CACHE_FILE", os.path.join(WORK_DIR, "analysis_cache.json"))
     ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE: float = float(
@@ -236,6 +241,8 @@ class Settings:
     )
     FEEDBACK_STORE_FILE: str = os.getenv("FEEDBACK_STORE_FILE", os.path.join(WORK_DIR, "feedback.json"))
     INVESTIGATION_ACTION_STORE_FILE: str = os.getenv("INVESTIGATION_ACTION_STORE_FILE", os.path.join(WORK_DIR, "investigation_actions.json"))
+    PRODUCT_POLICY_FILE: str = os.getenv("PRODUCT_POLICY_FILE", os.path.join(WORK_DIR, "product_policy.json"))
+    STRICT_PRODUCT_CLASSIFICATION: bool = _env_flag("STRICT_PRODUCT_CLASSIFICATION", False)
     UPLOAD_ZIP_MAX_FILES: int = int(os.getenv("UPLOAD_ZIP_MAX_FILES", "20000"))
     UPLOAD_ZIP_MAX_TOTAL_BYTES: int = int(os.getenv("UPLOAD_ZIP_MAX_TOTAL_BYTES", str(2 * 1024 * 1024 * 1024)))
     UPLOAD_ZIP_MAX_FILE_BYTES: int = int(os.getenv("UPLOAD_ZIP_MAX_FILE_BYTES", str(512 * 1024 * 1024)))
@@ -353,6 +360,29 @@ class Settings:
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(",")
 
+    # Production-hardened prompt minimization ceilings applied when ENVIRONMENT=production
+    # unless explicitly overridden by environment variable.
+    _PRODUCTION_BUDGET_DEFAULTS: dict[str, int] = {
+        "DEBUG_EXCERPT_CHAR_BUDGET": 4000,
+        "FTRUNNER_SNIPPET_CHAR_BUDGET": 1500,
+        "PRODUCT_KNOWLEDGE_MAX_CONTEXT_CHARS": 2500,
+        "PRODUCT_KNOWLEDGE_SECTION_MAX_CHARS": 4000,
+        "PRODUCT_KNOWLEDGE_TOP_K": 3,
+        "PRODUCT_ACRONYM_MAX_PROMPT_ENTRIES": 25,
+        "AI_MAX_PROMPT_CHARS": 12000,
+    }
+
+    def apply_production_prompt_budgets(self) -> None:
+        """Tighten prompt/context budgets to production ceilings unless explicitly overridden."""
+        if (self.ENVIRONMENT or "").strip().lower() != "production":
+            return
+        for attr, prod_cap in self._PRODUCTION_BUDGET_DEFAULTS.items():
+            if os.getenv(attr) is not None:
+                continue
+            current = int(getattr(self, attr))
+            if current > prod_cap:
+                setattr(self, attr, prod_cap)
+
     def validate_security_posture(self) -> None:
         """Fail fast on invalid environment/auth settings or unsafe production defaults."""
         env = (self.ENVIRONMENT or "").strip().lower()
@@ -362,6 +392,7 @@ class Settings:
                 f"{', '.join(sorted(ENVIRONMENTS))}."
             )
         self.ENVIRONMENT = env
+        self.apply_production_prompt_budgets()
 
         auth_mode = (self.AUTH_MODE or "").strip().lower()
         if auth_mode not in AUTH_MODES:

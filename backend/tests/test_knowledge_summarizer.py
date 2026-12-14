@@ -231,3 +231,63 @@ class TestDefaultChatRequiresLlm:
 
         assert summarizer_mod._default_chat("sys", "user") == '{"summary": "ok"}'
         assert calls == [("sys", "user", "gpt-5.4-mini")]
+
+
+class TestDocumentSectionRedactionAndDlp:
+    def test_sensitive_section_text_and_heading_are_redacted_before_llm_call(self):
+        captured: list[str] = []
+
+        def fake_chat(system_prompt, user_prompt):  # noqa: ARG001
+            captured.append(user_prompt)
+            return json.dumps({"summary": "12V rail debug guidance."})
+
+        sec = ExtractedSection(
+            section_id="doc-s000",
+            doc_id="doc",
+            product_code="M79060-001",
+            category="debug_learning",
+            heading="Debug from eng.alice@intel.com at FAB-42",
+            order=0,
+            text=(
+                "Investigated lot_id=L998877 on 10.20.30.40 with "
+                "\\\\filesrv01\\share\\raw.log and token ghp_1234567890abcdef."
+            ),
+        )
+        result = LlmSectionSummarizer(chat=fake_chat, model="fake-mini").summarize(
+            sec, "M79060-001_Debug.pdf"
+        )
+
+        assert len(captured) == 1
+        sent = captured[0]
+        assert "eng.alice@intel.com" not in sent
+        assert "FAB-42" not in sent
+        assert "L998877" not in sent
+        assert "10.20.30.40" not in sent
+        assert "filesrv01" not in sent
+        assert "ghp_1234567890abcdef" not in sent
+        assert "[REDACTED_EMAIL]" in sent
+        assert "[REDACTED_SITE]" in sent
+        assert "[REDACTED_LOT_ID]" in sent
+        assert "[REDACTED_IP]" in sent
+        assert "[REDACTED_TOKEN]" in sent
+        assert result.summary == "12V rail debug guidance."
+
+    def test_dlp_failure_blocks_llm_summarization_fail_closed(self, tmp_path, monkeypatch):
+        from app.config import settings
+
+        called = False
+
+        def should_not_call(system_prompt, user_prompt):  # noqa: ARG001
+            nonlocal called
+            called = True
+            return '{"summary": "should never run"}'
+
+        # Corrupt/missing extra DLP patterns file triggers fail-closed check_egress_safe().
+        monkeypatch.setattr(settings, "REDACTION_EXTRA_PATTERNS_FILE", str(tmp_path / "missing_rules.json"))
+
+        with pytest.raises(ProductKnowledgeError, match="DLP gate"):
+            LlmSectionSummarizer(chat=should_not_call, model="fake-mini").summarize(
+                _section("Clean text"), "M79060-001_Debug.pdf"
+            )
+        assert called is False
+

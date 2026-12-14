@@ -17,6 +17,11 @@ from .redaction import redact
 log = logging.getLogger("cotrace.audit")
 
 GENESIS_HASH = "0" * 64
+_SAFE_AUDIT_META_KEYS: frozenset[str] = frozenset({
+    "prompt_sha256",
+    "input_tokens",
+    "output_tokens",
+})
 _SENSITIVE_META_KEYS = (
     "token",
     "password",
@@ -67,7 +72,8 @@ def _scrub_metadata(value: Any, depth: int = 0) -> Any:
         cleaned: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)[:80]
-            if any(tok in key.lower() for tok in _SENSITIVE_META_KEYS):
+            key_lower = key.lower()
+            if key_lower not in _SAFE_AUDIT_META_KEYS and any(tok in key_lower for tok in _SENSITIVE_META_KEYS):
                 cleaned[key] = "[REDACTED]"
             else:
                 cleaned[key] = _scrub_metadata(v, depth + 1)

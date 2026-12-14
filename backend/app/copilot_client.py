@@ -21,6 +21,7 @@ Design notes
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -28,15 +29,18 @@ import re
 import ssl
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
 
+from .audit_log import get_audit_logger
 from .config import settings, validate_copilot_url
 from .models import AnalysisResult, LlmAnalysisResult, LlmModelRole, LlmUsageMetrics
-from .redaction import redact
+from .redaction import check_egress_safe, redact
 
 
 _DIAGNOSE_SYSTEM_PROMPT = (
@@ -129,6 +133,21 @@ class CopilotTransientError(CopilotError):
 
 class CopilotResponseError(CopilotError):
     """Non-JSON, empty, or oversized provider response."""
+
+
+class CopilotEgressBlockedError(CopilotError):
+    """Outbound AI call aborted by the fail-closed pre-send DLP gate."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        reasons: tuple[str, ...] = (),
+        matched_rules: tuple[str, ...] = (),
+    ) -> None:
+        self.reasons = reasons
+        self.matched_rules = matched_rules
+        super().__init__(detail)
 
 
 def _secret_values() -> list[str]:
@@ -642,15 +661,187 @@ def active_reasoning_model() -> str:
     return settings.COPILOT_REASONING_MODEL
 
 
+@dataclass(frozen=True)
+class EgressAuditContext:
+    """Per-call metadata attached to ``ai.egress`` and ``ai.egress_blocked`` audit events."""
+
+    actor_id: str = "system"
+    actor_login: str = "system"
+    product_code: str | None = None
+    redaction_hits: int = 0
+    purpose: str = "llm_call"
+
+
+_egress_audit_ctx: ContextVar[EgressAuditContext | None] = ContextVar(
+    "cotrace_egress_audit_ctx", default=None
+)
+
+
+@contextmanager
+def egress_audit_context(
+    *,
+    actor_id: str | None = None,
+    actor_login: str | None = None,
+    product_code: str | None = None,
+    redaction_hits: int = 0,
+    purpose: str = "llm_call",
+) -> Iterator[EgressAuditContext]:
+    """Bind caller/product/redaction context for forensic ``ai.egress`` auditing."""
+    ctx = EgressAuditContext(
+        actor_id=(actor_id or "").strip() or "system",
+        actor_login=(actor_login or actor_id or "").strip() or "system",
+        product_code=(product_code or "").strip() or None,
+        redaction_hits=max(0, int(redaction_hits)),
+        purpose=purpose,
+    )
+    token = _egress_audit_ctx.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _egress_audit_ctx.reset(token)
+
+
+def _current_egress_context() -> EgressAuditContext:
+    return _egress_audit_ctx.get() or EgressAuditContext()
+
+
+def _prompt_sha256(system_prompt: str, user_prompt: str) -> str:
+    h = hashlib.sha256()
+    h.update((system_prompt or "").encode("utf-8"))
+    h.update(b"\n")
+    h.update((user_prompt or "").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _enforce_egress_dlp_gate(
+    user_prompt: str,
+    *,
+    model: str,
+    prompt_sha256: str = "",
+) -> None:
+    """Invoke fail-closed pre-send DLP check and prompt-size ceiling before AI egress."""
+    ctx = _current_egress_context()
+    max_chars = int(getattr(settings, "AI_MAX_PROMPT_CHARS", 0) or 0)
+    if max_chars > 0 and len(user_prompt) > max_chars:
+        log.warning(
+            "Blocked outbound AI call to %s: prompt length %s exceeds AI_MAX_PROMPT_CHARS (%s)",
+            model,
+            len(user_prompt),
+            max_chars,
+        )
+        try:
+            get_audit_logger().record(
+                action="ai.egress_blocked",
+                outcome="denied",
+                resource_type="llm_prompt",
+                resource_id=model,
+                actor_id=ctx.actor_id,
+                actor_login=ctx.actor_login,
+                metadata={
+                    "actor_id": ctx.actor_id,
+                    "product_code": ctx.product_code,
+                    "model": model,
+                    "prompt_sha256": prompt_sha256,
+                    "input_chars": len(user_prompt),
+                    "max_chars": max_chars,
+                    "reasons": ["prompt_budget_exceeded"],
+                },
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("Failed to emit ai.egress_blocked audit record for prompt budget")
+        raise CopilotEgressBlockedError(
+            f"Prompt exceeds AI_MAX_PROMPT_CHARS ({len(user_prompt)} > {max_chars})",
+            reasons=("prompt_budget_exceeded",),
+            matched_rules=(),
+        )
+
+    egress = check_egress_safe(user_prompt)
+    if egress.allowed:
+        return
+    summary = ", ".join(egress.matched_rules or egress.reasons) or "dlp_policy_violation"
+    log.warning("Blocked outbound AI call to %s by pre-send DLP gate: %s", model, summary)
+    try:
+        get_audit_logger().record(
+            action="ai.egress_blocked",
+            outcome="denied",
+            resource_type="llm_prompt",
+            resource_id=model,
+            actor_id=ctx.actor_id,
+            actor_login=ctx.actor_login,
+            metadata={
+                "actor_id": ctx.actor_id,
+                "product_code": ctx.product_code,
+                "model": model,
+                "prompt_sha256": prompt_sha256,
+                "matched_rules": list(egress.matched_rules),
+                "reasons": list(egress.reasons),
+                "hit_count": egress.hit_count,
+                "error": egress.error,
+            },
+        )
+    except Exception:  # noqa: BLE001 - never bypass DLP block if audit sink fails
+        log.exception("Failed to emit ai.egress_blocked audit record")
+    raise CopilotEgressBlockedError(
+        f"DLP gate blocked AI egress ({summary})",
+        reasons=egress.reasons,
+        matched_rules=egress.matched_rules,
+    )
+
+
+def _record_ai_egress_audit(
+    *,
+    model: str,
+    prompt_sha256: str,
+    input_chars: int,
+    completion: CopilotCompletion,
+) -> None:
+    """Emit forensic ``ai.egress`` metadata without storing raw prompt/response text."""
+    ctx = _current_egress_context()
+    try:
+        get_audit_logger().record(
+            action="ai.egress",
+            outcome="success",
+            resource_type="llm_completion",
+            resource_id=model,
+            actor_id=ctx.actor_id,
+            actor_login=ctx.actor_login,
+            metadata={
+                "actor_id": ctx.actor_id,
+                "product_code": ctx.product_code,
+                "model": model,
+                "provider": settings.LLM_PROVIDER,
+                "purpose": ctx.purpose,
+                "prompt_sha256": prompt_sha256,
+                "input_chars": input_chars,
+                "input_tokens": completion.input_tokens,
+                "output_tokens": completion.output_tokens,
+                "redaction_hits": ctx.redaction_hits,
+            },
+        )
+    except Exception:  # noqa: BLE001 - audit failure must not drop valid completion
+        log.exception("Failed to emit ai.egress audit record")
+
+
 def complete(system_prompt: str, user_prompt: str, model: str) -> CopilotCompletion:
     """Run one non-streaming completion via the configured enterprise Copilot backend."""
+    digest = _prompt_sha256(system_prompt, user_prompt)
+    input_chars = len(system_prompt or "") + len(user_prompt or "")
+    _enforce_egress_dlp_gate(user_prompt, model=model, prompt_sha256=digest)
     if settings.LLM_PROVIDER == "copilot_cli":
         from . import copilot_cli_client  # noqa: PLC0415
 
-        return copilot_cli_client.complete(system_prompt, user_prompt, model)
-    if not is_http_available():
-        raise CopilotConfigError("Copilot HTTP provider is not configured")
-    return _get_transport().complete(system_prompt, user_prompt, model)
+        completion = copilot_cli_client.complete(system_prompt, user_prompt, model)
+    else:
+        if not is_http_available():
+            raise CopilotConfigError("Copilot HTTP provider is not configured")
+        completion = _get_transport().complete(system_prompt, user_prompt, model)
+    _record_ai_egress_audit(
+        model=model,
+        prompt_sha256=digest,
+        input_chars=input_chars,
+        completion=completion,
+    )
+    return completion
 
 
 def _usage_kwargs(completion: CopilotCompletion) -> dict[str, Any]:
@@ -1221,9 +1412,9 @@ def analyze_with_metrics(
                     credit_tokens_per_credit=settings.LLM_TOKEN_CREDIT_SIZE,
                 )
                 metrics.add_model_error("mini", model=mini_model)
-                if isinstance(exc, (CopilotAuthError, CopilotConfigError)):
+                if isinstance(exc, (CopilotAuthError, CopilotConfigError, CopilotEgressBlockedError)):
                     active_role = None
-                    log.warning("Copilot mini model call failed because authentication/configuration is unavailable.", exc_info=True)
+                    log.warning("Copilot mini model call aborted (%s).", type(exc).__name__, exc_info=True)
                     raise
                 log.warning("Copilot mini model call failed; continuing to reasoning with raw context.", exc_info=True)
             finally:
@@ -1265,6 +1456,18 @@ def analyze_with_metrics(
         log.info("Copilot analysis finished: %s output chars.", len(content))
         return LlmAnalysisResult(
             **analysis.model_dump(),
+            metrics=metrics,
+        )
+    except CopilotEgressBlockedError as exc:
+        from . import llm_client
+
+        log.warning("AI egress aborted by DLP gate; degrading safely to offline_stub: %s", exc)
+        root, solution, _ = llm_client._offline_stub(error_code, error_message)
+        reason = ", ".join(exc.matched_rules or exc.reasons) or "policy"
+        return LlmAnalysisResult(
+            root_cause=root,
+            suggested_solution=f"{solution} (AI egress blocked by DLP gate: {reason})",
+            source="stub",
             metrics=metrics,
         )
     except Exception as exc:  # noqa: BLE001 - degrade gracefully to stub

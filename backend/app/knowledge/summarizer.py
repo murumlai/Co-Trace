@@ -14,10 +14,13 @@ Category-specific prompts extract:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 
+from ..audit_log import get_audit_logger
 from ..config import settings
+from ..redaction import RedactionOutcome, RedactionPolicyError, check_egress_safe, redact_with_stats
 from .models import (
     AcronymDefinition,
     DocumentCategory,
@@ -27,6 +30,8 @@ from .models import (
     LimitSpecRecord,
     RfcReference,
 )
+
+log = logging.getLogger("cotrace.knowledge.summarizer")
 
 
 class ProductKnowledgeError(RuntimeError):
@@ -174,6 +179,24 @@ def _default_chat(system_prompt: str, user_prompt: str) -> str:
     ).text
 
 
+def redact_extracted_section(section: ExtractedSection) -> tuple[ExtractedSection, RedactionOutcome]:
+    """Scrub sensitive indicators from an extracted document section prior to preview or AI egress."""
+    text_outcome = redact_with_stats(section.text)
+    heading_outcome = redact_with_stats(section.heading) if section.heading else RedactionOutcome("", 0, ())
+    combined_rules = tuple(dict.fromkeys([*heading_outcome.matched_rules, *text_outcome.matched_rules]))
+    scrubbed = section.model_copy(
+        update={
+            "heading": heading_outcome.text if section.heading else section.heading,
+            "text": text_outcome.text,
+        }
+    )
+    return scrubbed, RedactionOutcome(
+        text=text_outcome.text,
+        hits=text_outcome.hits + heading_outcome.hits,
+        matched_rules=combined_rules,
+    )
+
+
 class LlmSectionSummarizer:
     """Summarizes a parsed section into a curated ``KnowledgeSection``."""
 
@@ -182,22 +205,87 @@ class LlmSectionSummarizer:
         self._model = model or settings.PRODUCT_KNOWLEDGE_SUMMARY_MODEL
 
     def summarize(self, section: ExtractedSection, source_filename: str) -> KnowledgeSection:
-        system_prompt = _system_prompt(section.category)
-        user_prompt = _user_prompt(section)
-        content = self._chat(system_prompt, user_prompt)
+        try:
+            scrubbed_section, redaction_outcome = redact_extracted_section(section)
+        except RedactionPolicyError as exc:
+            log.warning(
+                "Blocked knowledge section %s (%s) due to redaction policy error: %s",
+                section.section_id,
+                source_filename,
+                exc,
+            )
+            try:
+                get_audit_logger().record(
+                    action="ai.egress_blocked",
+                    outcome="denied",
+                    resource_type="knowledge_section",
+                    resource_id=section.section_id,
+                    actor_id="system",
+                    actor_login="system",
+                    metadata={
+                        "filename": source_filename,
+                        "product_code": section.product_code,
+                        "reasons": ["custom_dlp_patterns_unavailable"],
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to emit ai.egress_blocked audit record for section %s", section.section_id)
+            raise ProductKnowledgeError(
+                f"Document section '{section.section_id}' blocked by pre-send DLP gate ({exc})."
+            ) from exc
+        system_prompt = _system_prompt(scrubbed_section.category)
+        user_prompt = _user_prompt(scrubbed_section)
+        egress = check_egress_safe(user_prompt)
+        if not egress.allowed:
+            summary = ", ".join(egress.matched_rules or egress.reasons) or "dlp_policy_violation"
+            log.warning(
+                "Blocked knowledge section %s (%s) from LLM summarization by DLP gate: %s",
+                scrubbed_section.section_id,
+                source_filename,
+                summary,
+            )
+            try:
+                get_audit_logger().record(
+                    action="ai.egress_blocked",
+                    outcome="denied",
+                    resource_type="knowledge_section",
+                    resource_id=scrubbed_section.section_id,
+                    actor_id="system",
+                    actor_login="system",
+                    metadata={
+                        "filename": source_filename,
+                        "product_code": scrubbed_section.product_code,
+                        "matched_rules": list(egress.matched_rules),
+                        "reasons": list(egress.reasons),
+                        "hit_count": egress.hit_count,
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to emit ai.egress_blocked audit record for section %s", scrubbed_section.section_id)
+            raise ProductKnowledgeError(
+                f"Document section '{scrubbed_section.section_id}' blocked by pre-send DLP gate ({summary})."
+            )
+        from .. import copilot_client  # noqa: PLC0415
+
+        with copilot_client.egress_audit_context(
+            product_code=scrubbed_section.product_code,
+            redaction_hits=redaction_outcome.hits,
+            purpose="knowledge_summarization",
+        ):
+            content = self._chat(system_prompt, user_prompt)
         parsed = _parse_summary_json(content)
         warnings: list[str] = []
         if not parsed.get("summary"):
-            if section.category == "rfc_knowledge":
-                return _summarize_structured_rfc_section(section, source_filename)
+            if scrubbed_section.category == "rfc_knowledge":
+                return _summarize_structured_rfc_section(scrubbed_section, source_filename)
             warnings.append("Empty or unparseable summary from model.")
         return KnowledgeSection(
-            section_id=section.section_id,
-            doc_id=section.doc_id,
-            product_code=section.product_code,
-            category=section.category,
-            heading=section.heading,
-            order=section.order,
+            section_id=scrubbed_section.section_id,
+            doc_id=scrubbed_section.doc_id,
+            product_code=scrubbed_section.product_code,
+            category=scrubbed_section.category,
+            heading=scrubbed_section.heading,
+            order=scrubbed_section.order,
             summary=str(parsed.get("summary") or "").strip(),
             known_failures=_coerce_failures(parsed.get("known_failures")),
             acronyms=_coerce_acronyms(parsed.get("acronyms")),
