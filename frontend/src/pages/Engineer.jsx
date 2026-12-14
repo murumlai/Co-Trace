@@ -131,7 +131,12 @@ const compareGroups = (sortBy) => (left, right) => {
 }
 
 export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnToManager, onReviewKnowledge, initialViewState, onViewStateChange, feedbackDrafts = {}, onFeedbackDraftsChange, actionDrafts = {}, onActionDraftsChange }) {
-  const { isAdmin } = useAuth()
+  const {
+    isAdmin,
+    canMutateEngineer = true,
+    canExportDebugPacket = true,
+    canPurgeCache = isAdmin,
+  } = useAuth()
   const activeJob = useRef(jobId)
   activeJob.current = jobId
   const initialView = { ...DEFAULT_ENGINEER_VIEW_STATE, ...(initialViewState || {}) }
@@ -673,15 +678,15 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
     expanded,
     setExpanded,
     reanalyzing,
-    onReanalyze: reanalyze,
+    onReanalyze: canMutateEngineer ? reanalyze : undefined,
     clearingCache,
-    onClearCache: isAdmin ? clearCache : undefined,
+    onClearCache: canPurgeCache ? clearCache : undefined,
     exporting,
-    onExport: exportPacket,
+    onExport: canExportDebugPacket ? exportPacket : undefined,
     onReviewKnowledge,
     feedbackEntries: feedbackError ? null : feedbackEntries,
     feedbackBusy,
-    onFeedback: submitFeedback,
+    onFeedback: canMutateEngineer ? submitFeedback : undefined,
     visibleColumns,
     feedbackDrafts: currentFeedbackDrafts,
     onFeedbackDraftChange: (attemptId, value) => onFeedbackDraftsChange?.((current) => ({ ...current, [`${jobId}:${attemptId}`]: value })),
@@ -689,8 +694,8 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
     onActionDraftChange: (draftId, value) => onActionDraftsChange?.((current) => ({ ...current, [`${jobId}:${draftId}`]: value })),
     investigationActions: actionsError ? [] : investigationActions,
     investigationActionBusy,
-    onCreateInvestigationAction: actionsError ? undefined : createInvestigationAction,
-    onUpdateInvestigationAction: actionsError ? undefined : updateInvestigationAction,
+    onCreateInvestigationAction: (!actionsError && canMutateEngineer) ? createInvestigationAction : undefined,
+    onUpdateInvestigationAction: (!actionsError && canMutateEngineer) ? updateInvestigationAction : undefined,
   }
 
   const selectUnitAt = (index) => {
@@ -841,7 +846,7 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
             onClick={clearAllCache}
             disabled={clearingAll || cachedKeyCount === 0}
             title="Delete cached analysis results for the currently loaded folder/file/zip only"
-            className={`disabled:opacity-50 disabled:cursor-not-allowed${isAdmin ? '' : ' hidden'}`}
+            className={`disabled:opacity-50 disabled:cursor-not-allowed${canPurgeCache ? '' : ' hidden'}`}
           >
             {clearingAll ? 'Clearing…' : 'Clear cached results'}
             {cachedKeyCount > 0 && <span className="opacity-60">({cachedKeyCount})</span>}
@@ -931,7 +936,7 @@ export default function Engineer({ jobId, drillDown, onClearDrillDown, onReturnT
           clusters={clusters}
           activeSignature={activeSignature}
           exporting={exporting}
-          onExport={exportPacket}
+          onExport={canExportDebugPacket ? exportPacket : undefined}
           onSelect={(signature) => {
             onClearDrillDown?.()
             setActiveSignature(signature)
@@ -1088,17 +1093,19 @@ function ClusterPanel({ clusters, activeSignature, exporting, onSelect, onExport
                 <span className="hidden text-xs text-muted sm:block">{cluster.affected_serials?.length || 0} units</span>
                 <span className="hidden text-xs text-muted sm:block">Latest {lastSeen}</span>
               </button>
-              <Button
-                variant="ghost"
-                className="shrink-0 px-2 py-1"
-                disabled={exporting === cluster.signature}
-                onClick={() => onExport({
-                  signature: cluster.signature,
-                  filename: `co-trace-cluster-${cluster.signature}.md`,
-                })}
-              >
-                {exporting === cluster.signature ? 'Exporting…' : 'Export packet'}
-              </Button>
+              {onExport && (
+                <Button
+                  variant="ghost"
+                  className="shrink-0 px-2 py-1"
+                  disabled={exporting === cluster.signature}
+                  onClick={() => onExport({
+                    signature: cluster.signature,
+                    filename: `co-trace-cluster-${cluster.signature}.md`,
+                  })}
+                >
+                  {exporting === cluster.signature ? 'Exporting…' : 'Export packet'}
+                </Button>
+              )}
             </div>
           )
         })}
@@ -1835,9 +1842,11 @@ function FailureBlock({ attempt, index, total, isFinal, showSnippet, reanalyzing
         )}
 
         <div className="flex flex-wrap gap-3">
-          <Button onClick={() => onReanalyze(attempt)} disabled={reanalyzing === attempt.unit_id}>
-            {reanalyzing === attempt.unit_id ? 'Re-analyzing…' : 'Re-analyze this attempt'}
-          </Button>
+          {onReanalyze && (
+            <Button onClick={() => onReanalyze(attempt)} disabled={reanalyzing === attempt.unit_id}>
+              {reanalyzing === attempt.unit_id ? 'Re-analyzing…' : 'Re-analyze this attempt'}
+            </Button>
+          )}
           {canClearCache && (
             <Button
               onClick={() => onClearCache(attempt)}
@@ -1846,16 +1855,18 @@ function FailureBlock({ attempt, index, total, isFinal, showSnippet, reanalyzing
               {clearingCache === attempt.analysis_cache_key ? 'Clearing cache…' : 'Clear cached result'}
             </Button>
           )}
-          <Button
-            variant="ghost"
-            onClick={() => onExport({
-              unitId: attempt.unit_id,
-              filename: `co-trace-unit-${attempt.serial_number || attempt.unit_id}.md`,
-            })}
-            disabled={exporting === attempt.unit_id}
-          >
-            {exporting === attempt.unit_id ? 'Exporting…' : 'Export packet'}
-          </Button>
+          {onExport && (
+            <Button
+              variant="ghost"
+              onClick={() => onExport({
+                unitId: attempt.unit_id,
+                filename: `co-trace-unit-${attempt.serial_number || attempt.unit_id}.md`,
+              })}
+              disabled={exporting === attempt.unit_id}
+            >
+              {exporting === attempt.unit_id ? 'Exporting…' : 'Export packet'}
+            </Button>
+          )}
           {(attempt.knowledge_match_status !== 'matched' || attempt.unknown_acronyms?.length > 0) && (
             <Button
               variant="ghost"
@@ -1890,6 +1901,7 @@ function FeedbackControls({ attempt, entries, busy, onSubmit, note, onNoteChange
     )
   }
   const submit = async (action) => {
+    if (!onSubmit) return
     try {
       await onSubmit(attempt, action, note)
     } catch {
@@ -1911,6 +1923,10 @@ function FeedbackControls({ attempt, entries, busy, onSubmit, note, onNoteChange
           </div>
         )}
       </div>
+      {!onSubmit ? (
+        <p className="mt-2 text-xs text-muted">Read-only access: feedback submission requires Engineer or Admin role.</p>
+      ) : (
+      <>
       <textarea
         value={note}
         maxLength={2000}
@@ -1931,6 +1947,8 @@ function FeedbackControls({ attempt, entries, busy, onSubmit, note, onNoteChange
           </Button>
         ))}
       </div>
+      </>
+      )}
     </div>
   )
 }

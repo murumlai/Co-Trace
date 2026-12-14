@@ -235,7 +235,7 @@ function ProgressStage({ stage, status }) {
   return <Badge tone={meta.tone}>{meta.label}</Badge>
 }
 
-export default function Home({ onStartBatch, onStopBatch, onResumeBatch, processing, monitoringPaused, progress, batchError, llmMetrics, files, setFiles }) {
+export default function Home({ onStartBatch, onStopBatch, onResumeBatch, canUpload = true, processing, monitoringPaused, progress, batchError, llmMetrics, files, setFiles }) {
   const [dragging, setDragging] = useState(false)
   const [localError, setLocalError] = useState('')
   const [forceRefresh, setForceRefresh] = useState(false)
@@ -342,16 +342,28 @@ export default function Home({ onStartBatch, onStopBatch, onResumeBatch, process
       </div>
 
       <Card className="p-8 md:p-12">
+        {!canUpload && (
+          <div role="status" className="mb-6 rounded-lg border border-border bg-surface-2 px-4 py-3 text-sm text-muted">
+            Your current role has read-only access and cannot upload new batches. Open <strong>Recent batches</strong> to inspect authorized runs.
+          </div>
+        )}
         <div
           onDragOver={(e) => {
+            if (!canUpload) return
             e.preventDefault()
             setDragging(true)
           }}
           onDragLeave={() => setDragging(false)}
-          onDrop={onDrop}
+          onDrop={(e) => {
+            if (!canUpload) {
+              e.preventDefault()
+              return
+            }
+            onDrop(e)
+          }}
           className={[
             'rounded-panel border-2 border-dashed p-10 md:p-16 text-center transition-colors duration-200',
-            dragging ? 'border-accent bg-accent/5' : 'border-border bg-surface-2',
+            !canUpload ? 'opacity-60 border-border bg-surface-2' : dragging ? 'border-accent bg-accent/5' : 'border-border bg-surface-2',
           ].join(' ')}
         >
           <IconWell className="h-20 w-20 mx-auto mb-6">
@@ -410,8 +422,8 @@ export default function Home({ onStartBatch, onStopBatch, onResumeBatch, process
           )}
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
-            <Button onClick={() => folderInput.current?.click()}>Select folder</Button>
-            <Button onClick={() => fileInput.current?.click()}>Select files or .zip</Button>
+            <Button disabled={!canUpload} onClick={() => folderInput.current?.click()}>Select folder</Button>
+            <Button disabled={!canUpload} onClick={() => fileInput.current?.click()}>Select files or .zip</Button>
           </div>
 
           <input

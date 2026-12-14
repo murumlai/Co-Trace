@@ -12,6 +12,7 @@ import {
   YAxis,
 } from 'recharts'
 import { api } from '../api'
+import { useAuth } from '../auth'
 import { Badge, Button, Card, IconWell, MetricCard } from '../components/ui'
 import { additionalAttemptMetric, firstObservedPassMetric, formatRate, latestObservedYieldMetric } from '../managerMetrics'
 import {
@@ -51,6 +52,7 @@ function ChartCard({ title, subtitle, children }) {
 }
 
 export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SCOPE, onScopeChange }) {
+  const { canMutateEngineer = true, canViewComparison = true } = useAuth() || {}
   const activeJob = useRef(jobId)
   activeJob.current = jobId
   const [liveData, setData] = useState(null)
@@ -134,7 +136,11 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
   }, [jobId, reload, scopeKey])
 
   useEffect(() => {
-    if (!jobId) return undefined
+    if (!jobId || !canViewComparison) {
+      setComparison(null)
+      setComparisonLoading(false)
+      return undefined
+    }
     let active = true
     setComparisonLoading(true)
     setComparisonError('')
@@ -154,7 +160,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
     return () => {
       active = false
     }
-  }, [comparisonKey, jobId])
+  }, [canViewComparison, comparisonKey, jobId])
 
   useEffect(() => {
     if (!jobId) return undefined
@@ -589,7 +595,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
         error={printSnapshot ? (printSnapshot.resourceStates.actions === 'unavailable' ? 'Not available in this snapshot' : '') : actionsError}
         busy={actionBusy}
         onRetry={() => setActionsReload((value) => value + 1)}
-        onStatusChange={updateActionStatus}
+        onStatusChange={canMutateEngineer ? updateActionStatus : undefined}
         onOpen={(entry) => onDrillDown({
           attempt_id: entry.unit_id || null,
           signature: entry.signature || null,
@@ -715,7 +721,7 @@ function ActionQueue({ entries, error, busy, onRetry, onStatusChange, onOpen }) 
                 <td className="px-3 py-2"><button type="button" onClick={() => onOpen(entry)} className="text-accent hover:underline focus-ring">{entry.error_code || entry.signature || entry.unit_id}</button></td>
                 <td className="max-w-72 px-3 py-2"><span className="block truncate" title={entry.next_action}>{entry.next_action}</span></td>
                 <td className="px-3 py-2">{entry.assignee || 'Unassigned'}</td>
-                <td className="px-3 py-2"><select value={entry.status} disabled={busy === entry.action_id} onChange={(event) => onStatusChange(entry, event.target.value)} aria-label={`Status for ${entry.error_code || entry.action_id}`} className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-ink focus-ring"><option value="open">Open</option><option value="in_progress">In progress</option><option value="blocked">Blocked</option><option value="resolved">Resolved</option></select></td>
+                <td className="px-3 py-2">{onStatusChange ? <select value={entry.status} disabled={busy === entry.action_id} onChange={(event) => onStatusChange(entry, event.target.value)} aria-label={`Status for ${entry.error_code || entry.action_id}`} className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-ink focus-ring"><option value="open">Open</option><option value="in_progress">In progress</option><option value="blocked">Blocked</option><option value="resolved">Resolved</option></select> : <Badge tone="muted">{entry.status}</Badge>}</td>
                 <td className="px-3 py-2 text-xs text-muted">{new Date(entry.updated_at).toLocaleString()}</td>
               </tr>
             ))}</tbody>

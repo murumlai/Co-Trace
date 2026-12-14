@@ -30,9 +30,13 @@ export default function AdminDialog({ onClose }) {
       onClose()
     } catch (failure) {
       setPassword('')
-      setError(failure.status === 503
-        ? 'Admin mode is not configured. Ask the maintainer to set ADMIN_PASSWORD on the backend.'
-        : 'Could not enter Admin mode. Check your credentials and connection, then try again.')
+      if (failure.status === 410) {
+        setError('Local shared-password Admin login is retired in production. Admin access is granted via enterprise SSO groups.')
+      } else if (failure.status === 503) {
+        setError('Admin mode is not configured. Ask the maintainer to set ADMIN_PASSWORD on the backend.')
+      } else {
+        setError('Could not enter Admin mode. Check your credentials and connection, then try again.')
+      }
     } finally {
       setBusy(false)
     }

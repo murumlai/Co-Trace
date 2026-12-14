@@ -1,6 +1,10 @@
 const sharedUser = {
+  subject_id: 'shared-workspace',
   workspace_id: 'shared-workspace',
+  login: 'shared-workspace',
   username: 'shared-workspace',
+  roles: ['engineer', 'manager', 'viewer'],
+  auth_method: 'dev_local',
   is_admin: false,
 }
 
@@ -51,7 +55,16 @@ export const managerView = {
 
 const defaultResponses = new Map([
   ['GET /api/me', sharedUser],
-  ['POST /api/auth/admin/login', { user: { ...sharedUser, username: 'admin', is_admin: true } }],
+  ['POST /api/auth/admin/login', {
+    user: {
+      ...sharedUser,
+      login: 'admin',
+      username: 'admin',
+      roles: ['admin', 'curator', 'manager', 'engineer', 'viewer'],
+      auth_method: 'admin_shared',
+      is_admin: true,
+    },
+  }],
   ['POST /api/logout', { ok: true }],
   ['POST /api/logs/frontend', { ok: true }],
   ['GET /api/jobs', { items: [completedJob], next_cursor: null }],

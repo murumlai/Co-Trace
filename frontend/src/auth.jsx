@@ -1,88 +1,189 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
 
 const AuthContext = createContext(null)
-const SHARED_USER = Object.freeze({ workspace_id: 'shared-workspace', username: 'shared-workspace', is_admin: false })
+
+function normalizeRoles(me) {
+  if (!me) return []
+  if (Array.isArray(me.roles) && me.roles.length > 0) {
+    return Array.from(new Set(me.roles.map((r) => String(r).trim().toLowerCase()).filter(Boolean)))
+  }
+  if (me.is_admin) return ['admin']
+  if (me.primary_role) return [String(me.primary_role).trim().toLowerCase()]
+  return ['viewer']
+}
+
+function normalizeUser(me) {
+  if (!me) return null
+  const roles = normalizeRoles(me)
+  const login = me.login || me.username || me.subject_id || 'user'
+  const subjectId = me.subject_id || me.workspace_id || me.github_id || login
+  return {
+    ...me,
+    login,
+    username: login,
+    subject_id: subjectId,
+    workspace_id: subjectId,
+    roles,
+    is_admin: Boolean(me.is_admin || roles.includes('admin')),
+    auth_method: me.auth_method || 'dev_local',
+  }
+}
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(SHARED_USER)
+  const [user, setUser] = useState(null)
   const [checking, setChecking] = useState(true)
+  const [sessionExpired, setSessionExpired] = useState(false)
+  const [authError, setAuthError] = useState('')
   const [notice, setNotice] = useState('')
   const generation = useRef(0)
-  const userRef = useRef(SHARED_USER)
-  const adminGrantedAt = useRef(Number.NEGATIVE_INFINITY)
+  const userRef = useRef(null)
+  const authGrantedAt = useRef(Number.NEGATIVE_INFINITY)
 
-  const updateUser = (nextUser) => {
-    userRef.current = nextUser
-    setUser(nextUser)
-  }
+  const updateUser = useCallback((nextUser) => {
+    const normalized = normalizeUser(nextUser)
+    userRef.current = normalized
+    setUser(normalized)
+  }, [])
 
-  useEffect(() => {
-    let active = true
-    const current = generation.current
-    api.me({ authOptional: true })
-      .then((me) => {
-        if (!active || current !== generation.current) return
-        if (me?.is_admin) adminGrantedAt.current = performance.now()
-        updateUser(me)
-      })
-      .catch(() => {
-        if (!active || current !== generation.current) return
-        updateUser(SHARED_USER)
-      })
-      .finally(() => {
-        if (active) setChecking(false)
-      })
-    return () => {
-      active = false
+  const fetchSession = useCallback(async ({ isRetry = false } = {}) => {
+    const current = ++generation.current
+    if (isRetry) {
+      setChecking(true)
+      setAuthError('')
+    }
+    try {
+      const me = await api.me({ authOptional: true })
+      if (current !== generation.current) return null
+      authGrantedAt.current = performance.now()
+      const normalized = normalizeUser(me)
+      userRef.current = normalized
+      setUser(normalized)
+      setSessionExpired(false)
+      setAuthError('')
+      return normalized
+    } catch (error) {
+      if (current !== generation.current) return null
+      userRef.current = null
+      setUser(null)
+      setSessionExpired(error?.status === 401)
+      setAuthError(error?.message || 'Sign in with enterprise SSO to access Co-Trace.')
+      return null
+    } finally {
+      if (current === generation.current) setChecking(false)
     }
   }, [])
+
+  useEffect(() => {
+    fetchSession()
+    return () => {
+      generation.current += 1
+    }
+  }, [fetchSession])
 
   useEffect(() => {
     const onUnauthorized = (event) => {
-      if (!userRef.current?.is_admin) return
       const requestStartedAt = event.detail?.startedAt
-      if (Number.isFinite(requestStartedAt) && requestStartedAt < adminGrantedAt.current) return
+      if (Number.isFinite(requestStartedAt) && requestStartedAt < authGrantedAt.current) return
+      const status = event.detail?.status
+      const currentUser = userRef.current
+      if (!currentUser) return
       generation.current += 1
-      updateUser(SHARED_USER)
-      setNotice('Admin access is no longer available. Open Admin to sign in again; your workspace is unchanged.')
+      if (currentUser.auth_method === 'admin_shared' && status === 403) {
+        updateUser({
+          ...currentUser,
+          is_admin: false,
+          roles: ['engineer', 'manager', 'viewer'],
+          auth_method: 'dev_local',
+        })
+        setNotice('Admin access is no longer available. Open Admin to sign in again.')
+        return
+      }
+      updateUser(null)
+      setSessionExpired(true)
+      setAuthError('Your session has expired. Sign in again to continue.')
+      setNotice('Your session has expired. Sign in again to continue.')
     }
     window.addEventListener('cotrace:unauthorized', onUnauthorized)
     return () => window.removeEventListener('cotrace:unauthorized', onUnauthorized)
-  }, [])
+  }, [updateUser])
 
   const adminLogin = async (username, password) => {
     const current = ++generation.current
     const res = await api.adminLogin({ username, password })
-    if (current !== generation.current) return
-    adminGrantedAt.current = performance.now()
-    updateUser(res.user)
+    if (current !== generation.current) return null
+    authGrantedAt.current = performance.now()
+    const normalized = normalizeUser(res.user)
+    userRef.current = normalized
+    setUser(normalized)
+    setSessionExpired(false)
+    setAuthError('')
     setNotice('')
-    return res.user
+    return normalized
   }
 
   const logout = async () => {
     const current = ++generation.current
+    const prevMethod = userRef.current?.auth_method
     await api.logout()
     if (current !== generation.current) return
-    updateUser(SHARED_USER)
     setNotice('')
+    if (prevMethod === 'admin_shared' || prevMethod === 'dev_local') {
+      await fetchSession({ isRetry: true })
+      return
+    }
+    updateUser(null)
+    setSessionExpired(false)
+    setAuthError('You have signed out.')
   }
 
+  const signInWithSso = useCallback(() => {
+    const returnTo = `${window.location.pathname || '/'}${window.location.search || ''}`
+    window.location.assign(api.loginUrl(returnTo))
+  }, [])
+
+  const roles = useMemo(() => user?.roles || [], [user])
+  const hasRole = useCallback((role) => roles.includes(String(role).toLowerCase()), [roles])
+  const hasAnyRole = useCallback(
+    (...allowed) => allowed.some((r) => roles.includes(String(r).toLowerCase())),
+    [roles],
+  )
+
+  const value = useMemo(() => {
+    const isAdmin = hasRole('admin')
+    const canMutateEngineer = hasAnyRole('engineer', 'admin')
+    const canCurateKnowledge = hasAnyRole('curator', 'admin')
+    const canPurgeCache = hasAnyRole('curator', 'admin')
+    return {
+      user,
+      roles,
+      hasRole,
+      hasAnyRole,
+      workspaceId: user?.subject_id || null,
+      adminLogin,
+      logout,
+      signInWithSso,
+      retryAuth: () => fetchSession({ isRetry: true }),
+      checking,
+      sessionExpired,
+      authError,
+      isAuthed: !!user,
+      isAdmin,
+      canUpload: canMutateEngineer,
+      canMutateEngineer,
+      canExportDebugPacket: canMutateEngineer,
+      canViewComparison: hasAnyRole('manager', 'engineer', 'admin'),
+      canCurateKnowledge,
+      canPurgeCache,
+      canDeleteKnowledgePack: isAdmin,
+      canUseDevAdminLogin: user?.auth_method === 'dev_local' || user?.auth_method === 'admin_shared',
+      notice,
+      clearNotice: () => setNotice(''),
+    }
+  }, [user, roles, hasRole, hasAnyRole, checking, sessionExpired, authError, notice, fetchSession, signInWithSso])
+
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        workspaceId: SHARED_USER.workspace_id,
-        adminLogin,
-        logout,
-        checking,
-        isAuthed: true,
-        isAdmin: !!user?.is_admin,
-        notice,
-        clearNotice: () => setNotice(''),
-      }}
-    >
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   )

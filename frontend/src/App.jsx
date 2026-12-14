@@ -34,7 +34,24 @@ function relPath(file) {
 const preferredViewKey = (username) => `cotrace-results-view:${String(username || '').toLocaleLowerCase()}`
 
 function Shell() {
-  const { checking, isAuthed, workspaceId: username, isAdmin, logout, notice, clearNotice } = useAuth()
+  const {
+    user,
+    roles,
+    checking,
+    isAuthed,
+    sessionExpired,
+    authError,
+    workspaceId: username,
+    isAdmin,
+    canUpload,
+    canMutateEngineer,
+    canUseDevAdminLogin,
+    logout,
+    signInWithSso,
+    retryAuth,
+    notice,
+    clearNotice,
+  } = useAuth()
   const [theme, setTheme] = useState(() => localStorage.getItem('cotrace-theme') || 'light')
   const [tab, setTab] = useState('home')
   const [jobId, setJobId] = useState(null)
@@ -573,6 +590,62 @@ function Shell() {
     onLoadMore: () => loadRecentJobs(),
   }
 
+  if (checking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-bg px-6">
+        <div role="status" className="rounded-panel border border-border bg-surface p-8 text-center shadow-sm max-w-md w-full">
+          <p className="font-display text-lg font-bold text-ink">Checking enterprise session…</p>
+          <p className="mt-2 text-sm text-muted">Verifying your signed-in identity and RBAC roles.</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (!isAuthed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-bg px-6">
+        <div role="region" aria-labelledby="sso-signin-title" className="rounded-panel border border-border bg-surface p-8 shadow-md max-w-md w-full space-y-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent">
+              <span className="font-display text-sm font-extrabold text-white">CT</span>
+            </div>
+            <div>
+              <h1 id="sso-signin-title" className="font-display text-xl font-bold text-ink">
+                {sessionExpired ? 'Session expired' : 'Sign in to Co-Trace'}
+              </h1>
+              <p className="text-xs text-muted">Enterprise Single Sign-On required</p>
+            </div>
+          </div>
+          <p className="text-sm text-muted">
+            {authError || (sessionExpired
+              ? 'Your authenticated session has expired or been revoked. Sign in again to continue.'
+              : 'Authenticate with your enterprise account to access manufacturing test logs and diagnoses.')}
+          </p>
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={signInWithSso}
+              className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:opacity-90 focus-ring"
+            >
+              Sign in with Enterprise SSO
+            </button>
+            <button
+              type="button"
+              onClick={retryAuth}
+              className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted transition-colors hover:bg-surface-2 hover:text-ink focus-ring"
+            >
+              Retry session check
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const userDisplay = user?.login || user?.username || 'user'
+  const roleLabel = roles.length ? roles.join(', ') : 'viewer'
+  const showSsoSignOut = user?.auth_method === 'entra_oidc'
+
   return (
     <div className="min-h-screen">
       <header className="sticky top-0 z-20 border-b border-border bg-surface/80 backdrop-blur">
@@ -594,7 +667,7 @@ function Shell() {
             <div className="hidden lg:flex items-center gap-3">
               <RecentBatches {...recentBatchProps} />
               <ThemeSwitch />
-              {(batchRunning || monitoringPaused) && (
+              {canMutateEngineer && (batchRunning || monitoringPaused) && (
                 <button
                   onClick={stopBatch}
                   className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-danger transition-colors duration-150 hover:border-danger hover:bg-danger/5 focus-ring"
@@ -602,13 +675,30 @@ function Shell() {
                   Stop batch
                 </button>
               )}
-              <button
-                onClick={toggleAdmin}
-                disabled={checking || leavingAdmin}
-                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+              <div
+                className="flex items-center gap-2 rounded-lg border border-border bg-surface-2 px-3 py-1.5 text-xs"
+                title={`Signed in as ${userDisplay} (${roleLabel})`}
               >
-                {isAdmin ? 'Exit Admin' : 'Admin'}
-              </button>
+                <span className="font-semibold text-ink">{userDisplay}</span>
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-medium text-accent">{roleLabel}</span>
+              </div>
+              {canUseDevAdminLogin && (
+                <button
+                  onClick={toggleAdmin}
+                  disabled={checking || leavingAdmin}
+                  className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+                >
+                  {isAdmin ? 'Exit Admin' : 'Admin'}
+                </button>
+              )}
+              {showSsoSignOut && (
+                <button
+                  onClick={() => logout().catch(() => setAdminError('Could not sign out. Check the connection and try again.'))}
+                  className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+                >
+                  Sign out
+                </button>
+              )}
             </div>
 
             <button
@@ -624,11 +714,15 @@ function Shell() {
 
           {menuOpen && (
             <div id="mobile-navigation" className="lg:hidden mb-3 rounded-panel border border-border bg-surface shadow-md p-4 flex flex-col gap-2">
+              <div className="flex items-center justify-between rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs">
+                <span className="font-semibold text-ink">{userDisplay}</span>
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-medium text-accent">{roleLabel}</span>
+              </div>
               {TABS.map(([id, label]) => (
                 <NavButton key={id} id={id} label={label} />
               ))}
               <RecentBatches {...recentBatchProps} mobile />
-              {(batchRunning || monitoringPaused) && (
+              {canMutateEngineer && (batchRunning || monitoringPaused) && (
                 <button
                   onClick={stopBatch}
                   className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-danger focus-ring"
@@ -637,13 +731,23 @@ function Shell() {
                 </button>
               )}
               <ThemeSwitch className="justify-center" />
-              <button
-                onClick={toggleAdmin}
-                disabled={checking || leavingAdmin}
-                className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
-              >
-                {isAdmin ? 'Exit Admin' : 'Admin'}
-              </button>
+              {canUseDevAdminLogin && (
+                <button
+                  onClick={toggleAdmin}
+                  disabled={checking || leavingAdmin}
+                  className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
+                >
+                  {isAdmin ? 'Exit Admin' : 'Admin'}
+                </button>
+              )}
+              {showSsoSignOut && (
+                <button
+                  onClick={() => logout().catch(() => setAdminError('Could not sign out. Check the connection and try again.'))}
+                  className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
+                >
+                  Sign out
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -704,6 +808,7 @@ function Shell() {
             onStartBatch={startBatch}
             onStopBatch={stopBatch}
             onResumeBatch={resumeBatch}
+            canUpload={canUpload}
             processing={batchRunning}
             monitoringPaused={monitoringPaused}
             progress={batchProgress}

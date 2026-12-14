@@ -14,7 +14,14 @@ const apiMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../api', () => ({ api: apiMocks }))
-vi.mock('../auth', () => ({ useAuth: () => ({ isAdmin: false }) }))
+vi.mock('../auth', () => ({
+  useAuth: () => ({
+    isAdmin: false,
+    canMutateEngineer: true,
+    canExportDebugPacket: true,
+    canPurgeCache: false,
+  }),
+}))
 
 const SELECTED_SIGNATURE = 'selected-manager-signature'
 const CLUSTER_COUNT = 40
