@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -16,11 +17,11 @@ _BACKEND_HANDLER_TAG = "_cotrace_backend_file"
 
 
 def setup_backend_logging(debug: bool | None = None) -> None:
-    """Configure backend logging for this process.
+    """Configure backend logging for this process using append-mode rotation.
 
-    The backend log is opened with ``mode='w'`` so every process start creates
-    a fresh file. Existing Co_Trace file handlers are removed first to avoid
-    duplicate lines in reload/test scenarios.
+    Uses ``RotatingFileHandler`` in append mode so log history survives process
+    restarts without truncation. Existing Co_Trace file handlers are removed
+    first to avoid duplicate lines in reload/test scenarios.
     """
     debug_enabled = settings.APP_DEBUG if debug is None else debug
     level = logging.DEBUG if debug_enabled else logging.INFO
@@ -32,7 +33,13 @@ def setup_backend_logging(debug: bool | None = None) -> None:
             root.removeHandler(handler)
             handler.close()
 
-    handler = logging.FileHandler(settings.BACKEND_LOG_FILE, mode="w", encoding="utf-8")
+    handler = RotatingFileHandler(
+        settings.BACKEND_LOG_FILE,
+        mode="a",
+        maxBytes=max(1024, settings.LOG_MAX_BYTES),
+        backupCount=max(1, settings.LOG_BACKUP_COUNT),
+        encoding="utf-8",
+    )
     setattr(handler, _BACKEND_HANDLER_TAG, True)
     handler.setLevel(level)
     handler.setFormatter(
@@ -60,10 +67,10 @@ def setup_backend_logging(debug: bool | None = None) -> None:
 
 
 def reset_frontend_log(debug: bool | None = None) -> None:
-    """Rewrite the frontend log for a new app run."""
+    """Append a startup marker to the frontend log without truncating prior runs."""
     debug_enabled = settings.APP_DEBUG if debug is None else debug
     os.makedirs(os.path.dirname(settings.FRONTEND_LOG_FILE) or ".", exist_ok=True)
-    with open(settings.FRONTEND_LOG_FILE, "w", encoding="utf-8") as fh:
+    with open(settings.FRONTEND_LOG_FILE, "a", encoding="utf-8") as fh:
         fh.write(_format_frontend_line("info", f"Frontend log started ({_debug_label(debug_enabled)}).") + "\n")
 
 
