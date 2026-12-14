@@ -519,6 +519,28 @@ class TestEntraOidcIdentityProvider:
         client = TestClient(fastapi_app)
         assert client.get("/api/auth/login", follow_redirects=False).status_code == 404
         assert client.get("/api/auth/callback?code=a&state=b", follow_redirects=False).status_code == 404
+        cfg = client.get("/api/auth/config").json()
+        assert cfg == {"auth_mode": "dev_local", "sso_auto_redirect": False, "sso_login_url": None}
+
+    def test_auth_config_enables_auto_redirect_only_when_entra_is_configured(self, oidc_env, monkeypatch):
+        from app.config import settings
+        from app.main import app as fastapi_app
+
+        client = TestClient(fastapi_app)
+        ready = client.get("/api/auth/config").json()
+        assert ready == {
+            "auth_mode": "entra_oidc",
+            "sso_auto_redirect": True,
+            "sso_login_url": "/api/auth/login",
+        }
+
+        monkeypatch.setattr(settings, "ENTRA_CLIENT_ID", "")
+        unready = client.get("/api/auth/config").json()
+        assert unready == {
+            "auth_mode": "entra_oidc",
+            "sso_auto_redirect": False,
+            "sso_login_url": "/api/auth/login",
+        }
 
     def test_accepts_entra_app_roles_claim_without_groups_and_enforces_mfa(self, oidc_env):
         private_key, jwks = oidc_env

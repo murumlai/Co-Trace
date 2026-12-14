@@ -46,6 +46,7 @@ async function request(path, { method = 'GET', body, headers = {}, signal, authO
 
 export const api = {
   loginUrl: (returnTo = '/') => appUrl(`/api/auth/login?return_to=${encodeURIComponent(returnTo)}`),
+  authConfig: () => request('/api/auth/config', { authOptional: true }),
   me: (options = {}) => request('/api/me', options),
   adminLogin: (payload) =>
     request('/api/auth/admin/login', { method: 'POST', body: payload, authOptional: true }),

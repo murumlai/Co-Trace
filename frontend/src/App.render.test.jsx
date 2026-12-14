@@ -7,6 +7,7 @@ import { saveWorkspaceState } from './workspaceState'
 
 const apiMocks = vi.hoisted(() => ({
   loginUrl: vi.fn((r = '/') => `/api/auth/login?return_to=${encodeURIComponent(r)}`),
+  authConfig: vi.fn(),
   me: vi.fn(),
   adminLogin: vi.fn(),
   logout: vi.fn(),
@@ -74,6 +75,7 @@ describe('Authenticated RBAC workspace shell', () => {
     window.history.replaceState(null, '', '/')
     vi.resetAllMocks()
     apiMocks.loginUrl.mockImplementation((r = '/') => `/api/auth/login?return_to=${encodeURIComponent(r)}`)
+    apiMocks.authConfig.mockResolvedValue({ auth_mode: 'entra_oidc', sso_auto_redirect: false, sso_login_url: '/api/auth/login' })
     apiMocks.me.mockResolvedValue(devUser)
     apiMocks.jobs.mockResolvedValue({ items: [], next_cursor: null })
     apiMocks.adminLogin.mockResolvedValue({ user: adminUser })
@@ -97,6 +99,31 @@ describe('Authenticated RBAC workspace shell', () => {
     await screen.findByRole('heading', { name: 'Sign in to Co-Trace' })
     expect(screen.getByRole('button', { name: 'Sign in with Enterprise SSO' })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: 'Upload test logs' })).toBeNull()
+  })
+
+  test('auto-redirects immediately to Enterprise SSO when sso_auto_redirect is true, with loop protection', async () => {
+    const replaceSpy = vi.fn()
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, pathname: '/engineer', search: '?job=j1', replace: replaceSpy, assign: vi.fn() },
+    })
+    try {
+      apiMocks.me.mockRejectedValue(Object.assign(new Error('Authentication required'), { status: 401 }))
+      apiMocks.authConfig.mockResolvedValue({ auth_mode: 'entra_oidc', sso_auto_redirect: true, sso_login_url: '/api/auth/login' })
+
+      render(<App />)
+      await waitFor(() => expect(replaceSpy).toHaveBeenCalledWith('/api/auth/login?return_to=%2Fengineer%3Fjob%3Dj1'))
+
+      // Second mount within cooldown must NOT loop-redirect; shows fallback sign-in screen instead.
+      cleanup()
+      replaceSpy.mockClear()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Sign in to Co-Trace' })
+      expect(replaceSpy).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
+    }
   })
 
   test('displays signed-in SSO user, role badges, and hides dev Admin button in Entra OIDC mode', async () => {

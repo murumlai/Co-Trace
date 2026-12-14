@@ -237,6 +237,18 @@ def github_login_unavailable() -> None:
     raise HTTPException(410, "GitHub sign-in is no longer used. Use enterprise SSO.")
 
 
+@app.get("/api/auth/config")
+def auth_config(provider: Any = Depends(get_identity_provider)) -> dict:
+    """Non-secret authentication routing metadata for browser SSO auto-redirect."""
+    is_oidc = settings.AUTH_MODE == "entra_oidc" and isinstance(provider, EntraOidcIdentityProvider)
+    sso_ready = bool(is_oidc and provider.is_configured())
+    return {
+        "auth_mode": settings.AUTH_MODE,
+        "sso_auto_redirect": sso_ready,
+        "sso_login_url": "/api/auth/login" if is_oidc else None,
+    }
+
+
 @app.get("/api/auth/login")
 def oidc_login(
     return_to: str = Query(default="/"),

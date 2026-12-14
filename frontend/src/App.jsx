@@ -38,6 +38,7 @@ function Shell() {
     user,
     roles,
     checking,
+    redirectingToSso,
     isAuthed,
     sessionExpired,
     authError,
@@ -590,12 +591,18 @@ function Shell() {
     onLoadMore: () => loadRecentJobs(),
   }
 
-  if (checking) {
+  if (checking || redirectingToSso) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-bg px-6">
         <div role="status" className="rounded-panel border border-border bg-surface p-8 text-center shadow-sm max-w-md w-full">
-          <p className="font-display text-lg font-bold text-ink">Checking enterprise session…</p>
-          <p className="mt-2 text-sm text-muted">Verifying your signed-in identity and RBAC roles.</p>
+          <p className="font-display text-lg font-bold text-ink">
+            {redirectingToSso ? 'Redirecting to Enterprise SSO…' : 'Checking enterprise session…'}
+          </p>
+          <p className="mt-2 text-sm text-muted">
+            {redirectingToSso
+              ? 'Opening Microsoft Enterprise Single Sign-On.'
+              : 'Verifying your signed-in identity and RBAC roles.'}
+          </p>
         </div>
       </div>
     )

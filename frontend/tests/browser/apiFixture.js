@@ -54,6 +54,7 @@ export const stakeholderView = {
 }
 
 const defaultResponses = new Map([
+  ['GET /api/auth/config', { auth_mode: 'dev_local', sso_auto_redirect: false, sso_login_url: null }],
   ['GET /api/me', sharedUser],
   ['POST /api/auth/admin/login', {
     user: {

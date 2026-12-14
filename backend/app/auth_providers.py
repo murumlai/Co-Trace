@@ -366,6 +366,20 @@ class EntraOidcIdentityProvider:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Session signing key is not securely configured")
         return settings.JWT_SECRET
 
+    def is_configured(self) -> bool:
+        """True when Entra OIDC has enough config to start a browser login redirect."""
+        if not settings.ENTRA_CLIENT_ID or not settings.ENTRA_REDIRECT_URI:
+            return False
+        if len((settings.JWT_SECRET or "").encode("utf-8")) < 32:
+            return False
+        has_explicit = all((
+            settings.ENTRA_ISSUER,
+            settings.ENTRA_AUTHORIZE_URL,
+            settings.ENTRA_TOKEN_URL,
+            settings.ENTRA_JWKS_URL,
+        ))
+        return bool(settings.ENTRA_TENANT_ID or has_explicit)
+
     def build_login_redirect(self, return_to: str | None = None) -> tuple[str, str]:
         """Create PKCE challenge, signed transaction cookie, and Entra authorize URL."""
         if not settings.ENTRA_CLIENT_ID or not settings.ENTRA_REDIRECT_URI:

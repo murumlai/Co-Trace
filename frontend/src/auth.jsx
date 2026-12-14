@@ -2,6 +2,33 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { api } from './api'
 
 const AuthContext = createContext(null)
+const SSO_REDIRECT_GUARD_KEY = 'cotrace:sso_auto_redirect_at'
+const SSO_SIGNED_OUT_KEY = 'cotrace:sso_signed_out'
+const SSO_REDIRECT_COOLDOWN_MS = 15_000
+
+function safeSessionGet(key) {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSessionSet(key, value) {
+  try {
+    sessionStorage.setItem(key, value)
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
+function safeSessionRemove(key) {
+  try {
+    sessionStorage.removeItem(key)
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
 
 function normalizeRoles(me) {
   if (!me) return []
@@ -33,6 +60,7 @@ function normalizeUser(me) {
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null)
   const [checking, setChecking] = useState(true)
+  const [redirectingToSso, setRedirectingToSso] = useState(false)
   const [sessionExpired, setSessionExpired] = useState(false)
   const [authError, setAuthError] = useState('')
   const [notice, setNotice] = useState('')
@@ -46,7 +74,13 @@ export function AuthProvider({ children }) {
     setUser(normalized)
   }, [])
 
-  const fetchSession = useCallback(async ({ isRetry = false } = {}) => {
+  const signInWithSso = useCallback(() => {
+    safeSessionRemove(SSO_SIGNED_OUT_KEY)
+    const returnTo = `${window.location.pathname || '/'}${window.location.search || ''}`
+    window.location.assign(api.loginUrl(returnTo))
+  }, [])
+
+  const fetchSession = useCallback(async ({ isRetry = false, allowAutoRedirect = false } = {}) => {
     const current = ++generation.current
     if (isRetry) {
       setChecking(true)
@@ -56,9 +90,12 @@ export function AuthProvider({ children }) {
       const me = await api.me({ authOptional: true })
       if (current !== generation.current) return null
       authGrantedAt.current = performance.now()
+      safeSessionRemove(SSO_REDIRECT_GUARD_KEY)
+      safeSessionRemove(SSO_SIGNED_OUT_KEY)
       const normalized = normalizeUser(me)
       userRef.current = normalized
       setUser(normalized)
+      setRedirectingToSso(false)
       setSessionExpired(false)
       setAuthError('')
       return normalized
@@ -67,6 +104,28 @@ export function AuthProvider({ children }) {
       const hadSession = Boolean(userRef.current)
       userRef.current = null
       setUser(null)
+
+      if (allowAutoRedirect && !hadSession && error?.status === 401 && safeSessionGet(SSO_SIGNED_OUT_KEY) !== '1') {
+        const lastAttempt = Number(safeSessionGet(SSO_REDIRECT_GUARD_KEY) || 0)
+        const withinCooldown = Number.isFinite(lastAttempt) && lastAttempt > 0 && (Date.now() - lastAttempt) < SSO_REDIRECT_COOLDOWN_MS
+        if (!withinCooldown && typeof api.authConfig === 'function') {
+          try {
+            const cfg = await api.authConfig()
+            if (current !== generation.current) return null
+            if (cfg?.sso_auto_redirect) {
+              safeSessionSet(SSO_REDIRECT_GUARD_KEY, String(Date.now()))
+              setRedirectingToSso(true)
+              const returnTo = `${window.location.pathname || '/'}${window.location.search || ''}`
+              window.location.replace(api.loginUrl(returnTo))
+              return null
+            }
+          } catch {
+            // Fall through to manual sign-in screen if auth config check fails.
+          }
+        }
+      }
+
+      setRedirectingToSso(false)
       setSessionExpired(hadSession && error?.status === 401)
       setAuthError(
         hadSession && error?.status === 401
@@ -80,7 +139,7 @@ export function AuthProvider({ children }) {
   }, [])
 
   useEffect(() => {
-    fetchSession()
+    fetchSession({ allowAutoRedirect: true })
     return () => {
       generation.current += 1
     }
@@ -137,15 +196,11 @@ export function AuthProvider({ children }) {
       await fetchSession({ isRetry: true })
       return
     }
+    safeSessionSet(SSO_SIGNED_OUT_KEY, '1')
     updateUser(null)
     setSessionExpired(false)
     setAuthError('You have signed out.')
   }
-
-  const signInWithSso = useCallback(() => {
-    const returnTo = `${window.location.pathname || '/'}${window.location.search || ''}`
-    window.location.assign(api.loginUrl(returnTo))
-  }, [])
 
   const roles = useMemo(() => user?.roles || [], [user])
   const hasRole = useCallback((role) => roles.includes(String(role).toLowerCase()), [roles])
@@ -168,8 +223,9 @@ export function AuthProvider({ children }) {
       adminLogin,
       logout,
       signInWithSso,
-      retryAuth: () => fetchSession({ isRetry: true }),
+      retryAuth: () => fetchSession({ isRetry: true, allowAutoRedirect: false }),
       checking,
+      redirectingToSso,
       sessionExpired,
       authError,
       isAuthed: !!user,
@@ -185,7 +241,7 @@ export function AuthProvider({ children }) {
       notice,
       clearNotice: () => setNotice(''),
     }
-  }, [user, roles, hasRole, hasAnyRole, checking, sessionExpired, authError, notice, fetchSession, signInWithSso])
+  }, [user, roles, hasRole, hasAnyRole, checking, redirectingToSso, sessionExpired, authError, notice, fetchSession, signInWithSso])
 
   return (
     <AuthContext.Provider value={value}>
