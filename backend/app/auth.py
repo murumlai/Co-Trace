@@ -181,6 +181,49 @@ def map_groups_to_roles(
     return mapper.map_groups(groups)
 
 
+class UserRoleMapper:
+    """Maps explicit user identities (``DOMAIN\\user`` or bare login) to canonical RBAC roles.
+
+    Intended for initial pilot rollouts before AGS groups are provisioned;
+    fails closed when no user matches.
+    """
+
+    def __init__(self, role_users: Mapping[str, Iterable[str]]) -> None:
+        normalized: dict[str, frozenset[str]] = {}
+        for role in ROLE_PRIORITY:
+            entries = role_users.get(role, ())
+            normalized[role] = frozenset(
+                str(item).strip().lower()
+                for item in entries
+                if str(item).strip()
+            )
+        self._role_users = normalized
+
+    @classmethod
+    def from_settings(cls, cfg: Any = settings) -> UserRoleMapper:
+        return cls({
+            ROLE_VIEWER: cfg.RBAC_USER_VIEWER,
+            ROLE_ENGINEER: cfg.RBAC_USER_ENGINEER,
+            ROLE_STAKEHOLDER: cfg.RBAC_USER_STAKEHOLDER,
+            ROLE_CURATOR: cfg.RBAC_USER_CURATOR,
+            ROLE_ADMIN: cfg.RBAC_USER_ADMIN,
+        })
+
+    def map_user(self, raw_user: str, login: str = "") -> tuple[str, ...]:
+        candidates: set[str] = set()
+        if raw_user.strip():
+            candidates.add(raw_user.strip().lower())
+        if login.strip():
+            candidates.add(login.strip().lower())
+        if not candidates:
+            return ()
+        return tuple(
+            role
+            for role in ROLE_PRIORITY
+            if self._role_users.get(role) and candidates.intersection(self._role_users[role])
+        )
+
+
 def resolve_authorized_products(
     groups: Iterable[str],
     login: str = "",

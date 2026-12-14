@@ -342,6 +342,114 @@ class TestIisHeaderIdentityProvider:
         )
         assert resp.status_code == 403
 
+    def test_resolves_ad_groups_when_iis_sends_only_logon_user(self, monkeypatch):
+        from app.ad_group_resolver import WindowsAdGroupResolver, parse_windows_user
+        from app.config import settings
+
+        assert parse_windows_user("AMR\\alice") == ("AMR", "alice")
+        assert parse_windows_user("GAR\\bob") == ("GAR", "bob")
+        assert parse_windows_user("carol@ger.corp.intel.com") == ("ger.corp.intel.com", "carol")
+        assert parse_windows_user("dave") == (None, "dave")
+
+        monkeypatch.setattr(settings, "IIS_RESOLVE_AD_GROUPS", True)
+        calls: list[tuple[str | None, str]] = []
+        now = [100.0]
+
+        def fake_lookup(domain: str | None, username: str) -> tuple[str, ...]:
+            calls.append((domain, username))
+            if domain == "GAR" and username == "bob":
+                return ("AGS-Engineers", "Domain Users")
+            raise OSError("DC unreachable")
+
+        resolver = WindowsAdGroupResolver(ttl_s=300, lookup_fn=fake_lookup, clock=lambda: now[0])
+        provider = IisHeaderIdentityProvider(
+            shared_secret="trusted-proxy-secret-value-1234",
+            trusted_proxy_ips=("127.0.0.1",),
+            role_mapper=GroupRoleMapper({ROLE_ENGINEER: ["AGS-Engineers"]}),
+            ad_group_resolver=resolver,
+        )
+        client = TestClient(self._build_app(provider), client=("127.0.0.1", 50000))
+
+        # First request queries AD for GAR\bob
+        r1 = client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "GAR\\bob",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["roles"] == [ROLE_ENGINEER]
+        assert r1.json()["subject_id"] == "iis:gar\\bob"
+        assert len(calls) == 1
+
+        # Second request within TTL hits cache without re-querying AD
+        now[0] += 60
+        assert client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "GAR\\bob",
+            },
+        ).status_code == 200
+        assert len(calls) == 1
+
+        # After TTL expires, resolver queries AD again
+        now[0] += 300
+        assert client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "GAR\\bob",
+            },
+        ).status_code == 200
+        assert len(calls) == 2
+
+        # AD lookup error fails closed with 403
+        r_err = client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "AMR\\unknown",
+            },
+        )
+        assert r_err.status_code == 403
+
+    def test_explicit_pilot_user_role_mapping_works_and_fails_closed(self, monkeypatch):
+        from app.auth import UserRoleMapper
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "IIS_RESOLVE_AD_GROUPS", False)
+        provider = IisHeaderIdentityProvider(
+            shared_secret="trusted-proxy-secret-value-1234",
+            trusted_proxy_ips=("127.0.0.1",),
+            role_mapper=GroupRoleMapper({}),
+            user_role_mapper=UserRoleMapper({
+                ROLE_ENGINEER: ["AMR\\alice"],
+                ROLE_ADMIN: ["gar\\adm1"],
+            }),
+        )
+        client = TestClient(self._build_app(provider), client=("127.0.0.1", 50000))
+
+        ok = client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "AMR\\alice",
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.json()["roles"] == [ROLE_ENGINEER]
+
+        denied = client.get(
+            "/whoami",
+            headers={
+                "X-CoTrace-Proxy-Secret": "trusted-proxy-secret-value-1234",
+                "X-Authenticated-User": "AMR\\unlisted",
+            },
+        )
+        assert denied.status_code == 403
+
 
 class TestEntraOidcIdentityProvider:
     @pytest.fixture()

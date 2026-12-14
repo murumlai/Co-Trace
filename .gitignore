@@ -14,8 +14,9 @@ frontend/.vite/
 frontend/playwright-report/
 frontend/test-results/
 
-# Env
+# Env & live IIS proxy config (may contain secrets)
 .env
+deploy/iis/web.config
 
 # Run logs
 backendLog.txt
@@ -24,10 +25,11 @@ frontend_Log.txt
 # Local editor settings
 .vscode/
 
-# Local planning/docs drafts. Keep the top-level README trackable.
+# Local planning/docs drafts. Keep the top-level README and deploy guide trackable.
 *.docx
 *.md
 !README.md
+!deploy/iis/README.md
 .github/skills/python-solid-architect/SKILL.md
 architecture.md
 designUI.md

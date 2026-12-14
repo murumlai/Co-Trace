@@ -158,6 +158,12 @@ class Settings:
     RBAC_GROUP_STAKEHOLDER: list[str] = _env_csv("RBAC_GROUP_STAKEHOLDER")
     RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
     RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
+    # Optional explicit user-to-role allowlists for pilot testing (e.g. "AMR\\alice,GAR\\bob").
+    RBAC_USER_VIEWER: list[str] = _env_csv("RBAC_USER_VIEWER")
+    RBAC_USER_ENGINEER: list[str] = _env_csv("RBAC_USER_ENGINEER")
+    RBAC_USER_STAKEHOLDER: list[str] = _env_csv("RBAC_USER_STAKEHOLDER")
+    RBAC_USER_CURATOR: list[str] = _env_csv("RBAC_USER_CURATOR")
+    RBAC_USER_ADMIN: list[str] = _env_csv("RBAC_USER_ADMIN")
     # Optional stakeholder product-scope map: "group_or_login=PROD1,PROD2;other=PROD3"
     RBAC_STAKEHOLDER_PRODUCT_SCOPES: str = os.getenv("RBAC_STAKEHOLDER_PRODUCT_SCOPES", "").strip()
 
@@ -170,6 +176,9 @@ class Settings:
     IIS_EMAIL_HEADER: str = os.getenv("IIS_EMAIL_HEADER", "X-Authenticated-Email").strip()
     IIS_NAME_HEADER: str = os.getenv("IIS_NAME_HEADER", "X-Authenticated-Name").strip()
     IIS_PRODUCTS_HEADER: str = os.getenv("IIS_PRODUCTS_HEADER", "X-Authenticated-Products").strip()
+    # Resolve Windows AD/AGS groups from {LOGON_USER} when IIS does not inject X-Authenticated-Groups.
+    IIS_RESOLVE_AD_GROUPS: bool = _env_flag("IIS_RESOLVE_AD_GROUPS", os.name == "nt")
+    IIS_AD_GROUP_CACHE_TTL_S: int = int(os.getenv("IIS_AD_GROUP_CACHE_TTL_S", "300"))
 
     # --- Microsoft Entra ID OIDC (AUTH_MODE=entra_oidc) ---
     ENTRA_TENANT_ID: str = os.getenv("ENTRA_TENANT_ID", "").strip()

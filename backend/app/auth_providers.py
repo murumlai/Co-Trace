@@ -24,6 +24,7 @@ import jwt
 from fastapi import HTTPException, Request, status
 from jwt import InvalidTokenError, PyJWKSet
 
+from .ad_group_resolver import AdGroupResolver, WindowsAdGroupResolver
 from .auth import (
     AuthenticatedUser,
     GroupRoleMapper,
@@ -36,6 +37,7 @@ from .auth import (
     ROLE_VIEWER,
     SHARED_WORKSPACE_ID,
     SessionLifecycleStore,
+    UserRoleMapper,
     VALID_ROLES,
     effective_session_ttl,
     get_session_store,
@@ -207,6 +209,8 @@ class IisHeaderIdentityProvider:
         email_header: str | None = None,
         name_header: str | None = None,
         role_mapper: GroupRoleMapper | None = None,
+        user_role_mapper: UserRoleMapper | None = None,
+        ad_group_resolver: AdGroupResolver | None = None,
     ) -> None:
         self._shared_secret = shared_secret
         self._secret_header = secret_header
@@ -216,6 +220,8 @@ class IisHeaderIdentityProvider:
         self._email_header = email_header
         self._name_header = name_header
         self._role_mapper = role_mapper
+        self._user_role_mapper = user_role_mapper
+        self._ad_group_resolver = ad_group_resolver or WindowsAdGroupResolver()
 
     @property
     def mode(self) -> str:
@@ -233,6 +239,9 @@ class IisHeaderIdentityProvider:
 
     def _effective_mapper(self) -> GroupRoleMapper:
         return self._role_mapper if self._role_mapper is not None else GroupRoleMapper.from_settings()
+
+    def _effective_user_mapper(self) -> UserRoleMapper:
+        return self._user_role_mapper if self._user_role_mapper is not None else UserRoleMapper.from_settings()
 
     def authenticate(self, request: Request) -> AuthenticatedUser | None:
         expected_secret = self._effective_secret()
@@ -261,16 +270,22 @@ class IisHeaderIdentityProvider:
         if not raw_user:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing authenticated user header")
 
+        login = _extract_login(raw_user)
         raw_groups = (request.headers.get(groups_hdr) or "").strip()
         groups = tuple(g.strip() for g in _GROUP_SPLIT_RE.split(raw_groups) if g.strip())
-        roles = self._effective_mapper().map_groups(groups)
+        if not groups and settings.IIS_RESOLVE_AD_GROUPS:
+            groups = self._ad_group_resolver.resolve_groups(raw_user)
+
+        combined_roles = set(self._effective_mapper().map_groups(groups)) | set(
+            self._effective_user_mapper().map_user(raw_user, login)
+        )
+        roles = tuple(role for role in ROLE_PRIORITY if role in combined_roles)
         if not roles:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
                 "Authenticated user is not assigned to any authorized Co-Trace RBAC group",
             )
 
-        login = _extract_login(raw_user)
         email = (request.headers.get(email_hdr) or "").strip() or (raw_user if "@" in raw_user else None)
         display_name = (request.headers.get(name_hdr) or "").strip() or login
         subject_id = f"iis:{raw_user.lower()}"
