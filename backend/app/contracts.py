@@ -29,6 +29,30 @@ AnalyzeFailure = Callable[[str | None, str | None, str], tuple[str, str, str] | 
 
 
 # ---------------------------------------------------------------------------
+# Identity & authentication contracts
+# ---------------------------------------------------------------------------
+
+class IdentityProvider(Protocol):
+    """Pluggable authentication adapter that extracts an authenticated user from a request.
+
+    Implementations (e.g. IIS Windows Integrated Auth trusted headers,
+    Microsoft Entra ID OIDC, or local development mode) return an
+    ``AuthenticatedUser`` when valid credentials are present, return ``None``
+    when no credentials are supplied, and raise an HTTP error when supplied
+    credentials or proxy headers are invalid or spoofed.
+    """
+
+    @property
+    def mode(self) -> str:
+        """Canonical AUTH_MODE identifier handled by this provider."""
+        ...
+
+    def authenticate(self, request: Any) -> Any | None:
+        """Resolve and validate the caller's identity from an incoming HTTP request."""
+        ...
+
+
+# ---------------------------------------------------------------------------
 # Job lifecycle contracts
 # ---------------------------------------------------------------------------
 

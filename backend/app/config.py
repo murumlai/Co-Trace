@@ -22,6 +22,10 @@ def _env_hosts(name: str, default: str = "") -> list[str]:
     return [h.strip().lower().rstrip(".") for h in os.getenv(name, default).split(",") if h.strip()]
 
 
+def _env_csv(name: str, default: str = "") -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
 # Repo root = two levels above this file (backend/app/config.py -> repo root).
 # Product-knowledge artifacts are generated here regardless of the process CWD.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -43,6 +47,8 @@ _COPILOT_TLS_TRUST_OPTIONS = frozenset({"system", "certifi"})
 _COPILOT_CLI_REASONING_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _COPILOT_CLI_AUTO_TIERS = frozenset({"", "balance", "intelligence"})
 _COPILOT_CLI_AUTO_TIER_ALIASES = {"standard": "balance"}
+ENVIRONMENTS = frozenset({"development", "production"})
+AUTH_MODES = frozenset({"iis_headers", "entra_oidc", "dev_local"})
 
 
 def normalize_cli_auto_tier(value: str | None) -> str:
@@ -143,6 +149,15 @@ class Settings:
     # Cost display uses token-credit estimates unless a provider returns exact
     # usage. Adjust this if your internal credit accounting uses a different unit.
     LLM_TOKEN_CREDIT_SIZE: int = int(os.getenv("LLM_TOKEN_CREDIT_SIZE", "1000"))
+
+    # --- Environment, Authentication & RBAC ---
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
+    AUTH_MODE: str = os.getenv("AUTH_MODE", "dev_local").strip().lower()
+    RBAC_GROUP_VIEWER: list[str] = _env_csv("RBAC_GROUP_VIEWER")
+    RBAC_GROUP_ENGINEER: list[str] = _env_csv("RBAC_GROUP_ENGINEER")
+    RBAC_GROUP_MANAGER: list[str] = _env_csv("RBAC_GROUP_MANAGER")
+    RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
+    RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
 
     JWT_SECRET: str = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173")
@@ -278,12 +293,52 @@ class Settings:
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(",")
 
+    def validate_security_posture(self) -> None:
+        """Fail fast on invalid environment/auth settings or unsafe production defaults."""
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env not in ENVIRONMENTS:
+            raise RuntimeError(
+                f"ENVIRONMENT={self.ENVIRONMENT!r} is invalid. Expected one of: "
+                f"{', '.join(sorted(ENVIRONMENTS))}."
+            )
+        self.ENVIRONMENT = env
+
+        auth_mode = (self.AUTH_MODE or "").strip().lower()
+        if auth_mode not in AUTH_MODES:
+            raise RuntimeError(
+                f"AUTH_MODE={self.AUTH_MODE!r} is invalid. Expected one of: "
+                f"{', '.join(sorted(AUTH_MODES))}."
+            )
+        self.AUTH_MODE = auth_mode
+
+        provider = normalize_llm_provider(self.LLM_PROVIDER)
+        if env == "production":
+            if auth_mode == "dev_local":
+                raise RuntimeError(
+                    "AUTH_MODE='dev_local' is forbidden when ENVIRONMENT='production'. "
+                    "Configure 'iis_headers' or 'entra_oidc'."
+                )
+            if provider == "copilot_cli":
+                raise RuntimeError(
+                    "LLM_PROVIDER='copilot_cli' is forbidden when ENVIRONMENT='production'. "
+                    "Use 'copilot_http' (after IAPM sign-off) or 'offline_stub'."
+                )
+            if len((self.JWT_SECRET or "").encode("utf-8")) < 32:
+                raise RuntimeError(
+                    "JWT_SECRET must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
+                )
+            if not self.COOKIE_SECURE:
+                raise RuntimeError(
+                    "COOKIE_SECURE must be enabled (1/true) when ENVIRONMENT='production'."
+                )
+
     def validate_enterprise_only(self) -> None:
-        """Fail fast unless the AI backend is enterprise Copilot (or the local stub).
+        """Fail fast unless the AI backend and security posture are permitted.
 
         The public GitHub Models provider has been removed and public github.com
         Copilot sessions are not permitted.
         """
+        self.validate_security_posture()
         requested = (self.LLM_PROVIDER or "").strip().lower()
         env_requested = (os.getenv("LLM_PROVIDER") or "").strip().lower()
         if requested in _DEPRECATED_PROVIDER_ALIASES or env_requested in _DEPRECATED_PROVIDER_ALIASES:
