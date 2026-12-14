@@ -439,3 +439,11 @@ class AcronymUpsertRequest(BaseModel):
     product_code: Optional[str] = None
     status: Literal["approved", "needs_review", "rejected"] = "approved"
     notes: Optional[str] = None
+
+
+class AcronymRollbackRequest(BaseModel):
+    """Rollback a glossary entry to a previous recorded revision."""
+
+    acronym: str
+    product_code: Optional[str] = None
+    version: int = Field(ge=1)

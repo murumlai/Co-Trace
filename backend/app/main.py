@@ -60,10 +60,16 @@ from .dependencies import (
     get_registry,
 )
 from .knowledge import parsing
-from .knowledge.models import PlaybookCreateRequest, PlaybookUpdateRequest
+from .knowledge.models import (
+    MakerCheckerViolationError,
+    PlaybookCreateRequest,
+    PlaybookRollbackRequest,
+    PlaybookUpdateRequest,
+    RevisionNotFoundError,
+)
 from .knowledge.summarizer import ProductKnowledgeError, is_llm_backend_available
 from .logging_config import setup_backend_logging, write_frontend_log
-from .models import AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
+from .models import AcronymRollbackRequest, AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
 from .investigation_action_store import ActionNotFound, ActionStoreUnavailable, ActionVersionConflict
 from .redaction import redact
 from .record_views import build_debug_packet, group_units_by_serial
@@ -1215,7 +1221,19 @@ def create_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.create(uuid.uuid4().hex, req, owner=user.login)
+    try:
+        entry = store.create(uuid.uuid4().hex, req, owner=user.login)
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="playbook.create",
+            resource_type="playbook",
+            resource_id="",
+            outcome="denied",
+            metadata={"product_code": req.product_code, "review_status": req.review_status, "reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
     dumped = entry.model_dump()
     _audit(
         request,
@@ -1223,7 +1241,7 @@ def create_playbook(
         action="playbook.create",
         resource_type="playbook",
         resource_id=str(dumped.get("playbook_id") or ""),
-        metadata={"product_code": req.product_code, "review_status": req.review_status},
+        metadata={"product_code": req.product_code, "review_status": req.review_status, "version": dumped.get("version")},
     )
     return dumped
 
@@ -1236,15 +1254,57 @@ def update_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.update(playbook_id, req)
+    try:
+        entry = store.update(playbook_id, req, actor=user.login)
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="playbook.approve" if req.review_status == "reviewed" else "playbook.update",
+            resource_type="playbook",
+            resource_id=playbook_id,
+            outcome="denied",
+            metadata={"reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
     if entry is None:
         raise HTTPException(404, "Playbook not found")
     _audit(
         request,
         user,
-        action="playbook.update",
+        action="playbook.approve" if req.review_status == "reviewed" else "playbook.update",
         resource_type="playbook",
         resource_id=playbook_id,
+        metadata={
+            "review_status": entry.review_status,
+            "version": entry.version,
+            "approved_by": entry.approved_by,
+        },
+    )
+    return entry.model_dump()
+
+
+@app.post("/api/knowledge/playbooks/{playbook_id}/rollback")
+def rollback_playbook(
+    playbook_id: str,
+    req: PlaybookRollbackRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
+    try:
+        entry = store.rollback(playbook_id, req.version, actor=user.login)
+    except RevisionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Playbook not found")
+    _audit(
+        request,
+        user,
+        action="playbook.rollback",
+        resource_type="playbook",
+        resource_id=playbook_id,
+        metadata={"target_version": req.version, "version": entry.version, "review_status": entry.review_status},
     )
     return entry.model_dump()
 
@@ -1256,7 +1316,7 @@ def retire_playbook(
     user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     store: Any = Depends(get_playbook_store),
 ) -> dict:
-    entry = store.retire(playbook_id)
+    entry = store.retire(playbook_id, actor=user.login)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
     _audit(
@@ -1265,6 +1325,7 @@ def retire_playbook(
         action="playbook.retire",
         resource_type="playbook",
         resource_id=playbook_id,
+        metadata={"version": entry.version},
     )
     return entry.model_dump()
 
@@ -1296,22 +1357,69 @@ def upsert_acronym(
         raise HTTPException(400, "acronym is required")
     if req.status == "approved" and not (req.definition or "").strip():
         raise HTTPException(400, "definition is required to approve an acronym")
-    entry = store.upsert_entry(
-        acronym=acronym,
-        definition=req.definition,
-        product_code=req.product_code,
-        status=req.status,
-        notes=req.notes,
-        source="manual",
-    )
+    try:
+        entry = store.upsert_entry(
+            acronym=acronym,
+            definition=req.definition,
+            product_code=req.product_code,
+            status=req.status,
+            notes=req.notes,
+            source="manual",
+            actor=user.login,
+        )
+    except MakerCheckerViolationError as exc:
+        _audit(
+            request,
+            user,
+            action="acronym.approve" if req.status == "approved" else "acronym.upsert",
+            resource_type="acronym",
+            resource_id=acronym.upper(),
+            outcome="denied",
+            metadata={"product_code": req.product_code, "status": req.status, "reason": "maker_checker"},
+        )
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     log.info("Acronym glossary upsert: %s (%s) -> %s.", entry.acronym, entry.product_code or "global", entry.status)
     _audit(
         request,
         user,
-        action="acronym.upsert",
+        action="acronym.approve" if entry.status == "approved" else "acronym.upsert",
         resource_type="acronym",
         resource_id=entry.acronym,
-        metadata={"product_code": entry.product_code, "status": entry.status},
+        metadata={
+            "product_code": entry.product_code,
+            "status": entry.status,
+            "version": entry.version,
+            "approved_by": entry.approved_by,
+        },
+    )
+    return entry.model_dump()
+
+
+@app.post("/api/knowledge/acronyms/rollback")
+def rollback_acronym(
+    req: AcronymRollbackRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
+    acronym = (req.acronym or "").strip()
+    if not acronym:
+        raise HTTPException(400, "acronym is required")
+    try:
+        entry = store.rollback_entry(acronym, req.product_code, req.version, actor=user.login)
+    except RevisionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Acronym not found")
+    _audit(
+        request,
+        user,
+        action="acronym.rollback",
+        resource_type="acronym",
+        resource_id=entry.acronym,
+        metadata={"target_version": req.version, "version": entry.version, "status": entry.status},
     )
     return entry.model_dump()
 
