@@ -10,7 +10,7 @@ import inspect
 import logging
 from collections.abc import Callable
 
-from . import analysis_cache, llm_client, redaction
+from . import analysis_cache, copilot_client, llm_client, redaction
 from .job_registry import Job
 from .knowledge.acronym_glossary import AcronymGlossaryContext
 from .knowledge.models import KnowledgeContext
@@ -204,9 +204,11 @@ def _analyze_unit(
         existing = job.signature_cache.get(sig)
         cached_analysis = _coerce_cached_analysis(existing) if existing is not None else None
         if not cached_analysis or cached_analysis.playbook_id != playbook.playbook_id:
+            pb_root, _ = copilot_client.sanitize_llm_text(playbook.root_cause or "")
+            pb_action, _ = copilot_client.sanitize_llm_text(playbook.corrective_action or "")
             cached_analysis = AnalysisResult(
-                root_cause=playbook.root_cause or _insufficient_root_cause(rec.error_code, err_msg),
-                suggested_solution=playbook.corrective_action or _insufficient_solution(),
+                root_cause=pb_root or _insufficient_root_cause(rec.error_code, err_msg),
+                suggested_solution=pb_action or _insufficient_solution(),
                 source="playbook",
                 playbook_id=playbook.playbook_id,
             )
@@ -263,7 +265,12 @@ def _analyze_unit(
         return rec.analysis_source
 
     if not force:
-        cached_entry = _cache.get(cache_key)
+        cached_entry = _cache_get(
+            _cache,
+            cache_key,
+            requester_id=getattr(job, "owner_id", None) or None,
+            expected_knowledge_hash=knowledge.knowledge_hash if knowledge else None,
+        )
         if cached_entry:
             root = str(cached_entry.get("root_cause") or "").strip() or _insufficient_root_cause(rec.error_code, err_msg)
             solution = str(cached_entry.get("suggested_solution") or "").strip() or _insufficient_solution()
@@ -448,6 +455,25 @@ def _record_glossary_unknowns(
         log.exception("Recording unknown acronyms failed for unit %s.", rec.unit_id)
 
 
+def _cache_get(
+    cache: object,
+    cache_key: str,
+    *,
+    requester_id: str | None = None,
+    expected_knowledge_hash: str | None = None,
+) -> dict | None:
+    """Call ``cache.get`` with governance kwargs when supported by the adapter."""
+    get_fn = getattr(cache, "get")
+    try:
+        return get_fn(
+            cache_key,
+            requester_id=requester_id,
+            expected_knowledge_hash=expected_knowledge_hash,
+        )
+    except TypeError:
+        return get_fn(cache_key)
+
+
 def _compose_knowledge_prompt(
     knowledge: KnowledgeContext | None, glossary: AcronymGlossaryContext | None
 ) -> str | None:
@@ -458,7 +484,7 @@ def _compose_knowledge_prompt(
     if glossary is not None and glossary.trusted_text:
         parts.append(glossary.trusted_text)
     if knowledge is not None and knowledge.context_text:
-        parts.append(knowledge.context_text)
+        parts.append(copilot_client.neutralize_grounding_markers(knowledge.context_text))
     if glossary is not None and glossary.unknown_text:
         parts.append(glossary.unknown_text)
     return "\n\n".join(parts) if parts else None
@@ -584,7 +610,9 @@ def _apply_exact_knowledge_fallback(
         f"Product knowledge has an exact {match.category} match for {rec.product_code or 'this product'}: "
         f"{symptom}."
     )
-    return rooted, action
+    clean_root, _ = copilot_client.sanitize_llm_text(rooted)
+    clean_action, _ = copilot_client.sanitize_llm_text(action)
+    return clean_root or root, clean_action or solution
 
 
 def _analysis_needs_knowledge_fallback(rec: UnitRecord, root: str, solution: str) -> bool:

@@ -21,9 +21,8 @@ from .config import normalize_llm_provider, settings
 log = logging.getLogger("cotrace.cache")
 
 _CACHE_SCHEMA_VERSION = 1
-# Bumped for the structured RCA output contract. Existing v4 entries remain
-# listable and admin-deletable but are unreachable from newly generated keys.
-_CACHE_PROMPT_VERSION = "analysis-v5"
+# Bumped for hardened prompt fencing, output validation, and cache governance.
+_CACHE_PROMPT_VERSION = "analysis-v6"
 # SDK-era key label kept so the HTTPS transport reuses existing entries; transport is not identity.
 _COPILOT_CACHE_PROVIDER = "copilot_sdk"
 _lock = threading.Lock()
@@ -43,10 +42,11 @@ def make_key(
     knowledge_sections: str | None = None,
     knowledge_categories: str | None = None,
     acronym_glossary_hash: str | None = None,
+    prompt_version: str | None = None,
 ) -> str:
     payload = {
         "schema_version": _CACHE_SCHEMA_VERSION,
-        "prompt_version": _CACHE_PROMPT_VERSION,
+        "prompt_version": prompt_version or _CACHE_PROMPT_VERSION,
         "provider": _cache_provider(),
         "model_identity": _model_identity(),
         "signature": signature,
@@ -66,14 +66,54 @@ def make_key(
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
-def get_entry(cache_key: str) -> dict[str, Any] | None:
+def _is_eligible_for_cross_user_reuse(entry: dict[str, Any], min_confidence: float) -> bool:
+    if entry.get("reviewed") is True or entry.get("is_admin_saved") is True:
+        return True
+    if entry.get("needs_more_evidence") is True:
+        return False
+    raw_conf = entry.get("confidence")
+    if isinstance(raw_conf, bool) or raw_conf is None:
+        return False
+    try:
+        conf = float(raw_conf)
+    except (TypeError, ValueError):
+        return False
+    return conf >= min_confidence
+
+
+def get_entry(
+    cache_key: str,
+    *,
+    requester_id: str | None = None,
+    min_confidence: float | None = None,
+    expected_knowledge_hash: str | None = None,
+    expected_prompt_version: str | None = None,
+) -> dict[str, Any] | None:
     if not settings.ANALYSIS_CACHE_ENABLED:
         return None
+    target_prompt_version = expected_prompt_version or _CACHE_PROMPT_VERSION
+    threshold = (
+        settings.ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE
+        if min_confidence is None
+        else float(min_confidence)
+    )
     with _lock:
         data = _load()
         entry = data["entries"].get(cache_key)
         if not entry:
             return None
+        stored_prompt_version = entry.get("prompt_version")
+        if stored_prompt_version and stored_prompt_version != target_prompt_version:
+            return None
+        if expected_knowledge_hash is not None:
+            stored_kh = str((entry.get("metadata") or {}).get("knowledge_hash") or "")
+            if stored_kh != str(expected_knowledge_hash):
+                return None
+        req_id = (requester_id or "").strip()
+        if req_id:
+            owner_id = str(entry.get("created_by") or "").strip()
+            if owner_id != req_id and not _is_eligible_for_cross_user_reuse(entry, threshold):
+                return None
         entry["last_used_at"] = _now()
         entry["hit_count"] = int(entry.get("hit_count", 0)) + 1
         _save(data)
@@ -104,6 +144,7 @@ def set_entry(
     created_by_login = str(metadata.get("created_by_login") or "")[:120]
     created_by_role = "admin" if str(metadata.get("created_by_role") or "").lower() == "admin" else "user"
     protected = bool(metadata.get("protected")) or created_by_role == "admin"
+    reviewed = bool(metadata.get("reviewed"))
     with _lock:
         data = _load()
         existing = data["entries"].get(cache_key, {})
@@ -127,6 +168,7 @@ def set_entry(
             "likely_owner": likely_owner,
             "safety_or_escape_risk": safety_or_escape_risk,
             "needs_more_evidence": needs_more_evidence,
+            "reviewed": bool(existing.get("reviewed", reviewed)) or reviewed,
             "provider": (settings.LLM_PROVIDER or "").lower(),
             "model_identity": _model_identity(),
             "prompt_version": _CACHE_PROMPT_VERSION,
@@ -143,6 +185,37 @@ def set_entry(
         }
         _save(data)
     log.info("Saved analysis cache entry %s.", write_key[:8])
+
+
+def purge_by_product(
+    product_code: str,
+    *,
+    actor_is_admin: bool = False,
+    actor_is_curator: bool = False,
+) -> int:
+    """Bulk-purge all cached analysis entries for ``product_code``.
+
+    Requires curator or admin role. Returns the count of removed entries.
+    """
+    if not (actor_is_admin or actor_is_curator):
+        return 0
+    target = (product_code or "").strip().casefold()
+    if not target:
+        return 0
+    with _lock:
+        data = _load()
+        to_remove = [
+            key
+            for key, entry in data["entries"].items()
+            if str((entry.get("metadata") or {}).get("product_code") or "").strip().casefold() == target
+        ]
+        for key in to_remove:
+            del data["entries"][key]
+        if to_remove:
+            _save(data)
+    if to_remove:
+        log.info("Purged %s analysis cache entries for product %s.", len(to_remove), product_code)
+    return len(to_remove)
 
 
 def delete_entry(
@@ -353,9 +426,26 @@ class DiskAnalysisCache:
             acronym_glossary_hash=acronym_glossary_hash,
         )
 
-    def get(self, cache_key: str) -> dict[str, Any] | None:
+    def get(
+        self,
+        cache_key: str,
+        *,
+        requester_id: str | None = None,
+        min_confidence: float | None = None,
+        expected_knowledge_hash: str | None = None,
+        expected_prompt_version: str | None = None,
+    ) -> dict[str, Any] | None:
         """Return a cached entry or ``None`` on a miss."""
-        return get_entry(cache_key)
+        kwargs: dict[str, Any] = {}
+        if requester_id is not None:
+            kwargs["requester_id"] = requester_id
+        if min_confidence is not None:
+            kwargs["min_confidence"] = min_confidence
+        if expected_knowledge_hash is not None:
+            kwargs["expected_knowledge_hash"] = expected_knowledge_hash
+        if expected_prompt_version is not None:
+            kwargs["expected_prompt_version"] = expected_prompt_version
+        return get_entry(cache_key, **kwargs)
 
     def put(
         self,
@@ -407,6 +497,20 @@ class DiskAnalysisCache:
         return delete_entry(
             cache_key,
             actor_id=actor_id,
+            actor_is_admin=actor_is_admin,
+            actor_is_curator=actor_is_curator,
+        )
+
+    def purge_by_product(
+        self,
+        product_code: str,
+        *,
+        actor_is_admin: bool = False,
+        actor_is_curator: bool = False,
+    ) -> int:
+        """Bulk-purge all cached entries for ``product_code``."""
+        return purge_by_product(
+            product_code,
             actor_is_admin=actor_is_admin,
             actor_is_curator=actor_is_curator,
         )

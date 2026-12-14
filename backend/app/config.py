@@ -231,6 +231,9 @@ class Settings:
     AUDIT_SYSLOG_PORT: int = int(os.getenv("AUDIT_SYSLOG_PORT", "514"))
     ANALYSIS_CACHE_ENABLED: bool = _env_flag("ANALYSIS_CACHE_ENABLED", True)
     ANALYSIS_CACHE_FILE: str = os.getenv("ANALYSIS_CACHE_FILE", os.path.join(WORK_DIR, "analysis_cache.json"))
+    ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE: float = float(
+        os.getenv("ANALYSIS_CACHE_SHARED_MIN_CONFIDENCE", "0.75")
+    )
     FEEDBACK_STORE_FILE: str = os.getenv("FEEDBACK_STORE_FILE", os.path.join(WORK_DIR, "feedback.json"))
     INVESTIGATION_ACTION_STORE_FILE: str = os.getenv("INVESTIGATION_ACTION_STORE_FILE", os.path.join(WORK_DIR, "investigation_actions.json"))
     UPLOAD_ZIP_MAX_FILES: int = int(os.getenv("UPLOAD_ZIP_MAX_FILES", "20000"))

@@ -1058,6 +1058,35 @@ def list_analysis_cache(
     return {"entries": cache.list_entries(actor_is_admin=user.is_admin)}
 
 
+@app.delete("/api/cache/analysis")
+def purge_analysis_cache_by_product(
+    product: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
+    product_code = (product or "").strip()
+    if not product_code:
+        raise HTTPException(400, "product query parameter is required")
+    purged = cache.purge_by_product(
+        product_code,
+        actor_is_admin=user.is_admin,
+        actor_is_curator=user.has_role(ROLE_CURATOR),
+    )
+    _audit(
+        request,
+        user,
+        action="cache.product_purge",
+        resource_type="analysis_cache",
+        resource_id=product_code,
+        metadata={"product_code": product_code, "purged_count": purged},
+    )
+    return {
+        "product": product_code,
+        "purged": purged,
+    }
+
+
 @app.delete("/api/cache/analysis/{cache_key}")
 def clear_analysis_cache(
     cache_key: str,
