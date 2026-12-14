@@ -42,13 +42,24 @@ def build_llm_context(record: UnitRecord) -> tuple[str, str]:
     return record.error_message or "", "error_message"
 
 
-def _redacted_context(record: UnitRecord) -> tuple[str, str, str]:
-    """Return (redacted_error_message, redacted_context, context_source)."""
-    err_msg = redaction.redact(record.error_message)
+def _redacted_context_with_hits(record: UnitRecord) -> tuple[str, str, str, int]:
+    """Return (redacted_error_message, redacted_context, context_source, redaction_hits)."""
+    err_outcome = redaction.redact_with_stats(record.error_message)
     raw_context, source = build_llm_context(record)
     # debug_excerpt is stored redacted with keep_serial=True; re-redacting with
     # the default scrubs the serial before anything leaves the process.
-    snippet = redaction.redact(raw_context or record.error_message or "")
+    snippet_outcome = redaction.redact_with_stats(raw_context or record.error_message or "")
+    return (
+        err_outcome.text,
+        snippet_outcome.text,
+        source,
+        err_outcome.hits + snippet_outcome.hits,
+    )
+
+
+def _redacted_context(record: UnitRecord) -> tuple[str, str, str]:
+    """Return (redacted_error_message, redacted_context, context_source)."""
+    err_msg, snippet, source, _ = _redacted_context_with_hits(record)
     return err_msg, snippet, source
 
 
@@ -197,7 +208,7 @@ def _analyze_unit(
     _cache: object = cache if cache is not None else _ac_module._default_cache
     sig = signature_for(rec)
     rec.signature = sig
-    err_msg, snippet, context_source = _redacted_context(rec)
+    err_msg, snippet, context_source, redaction_hits = _redacted_context_with_hits(rec)
     rec.redacted_snippet = snippet
     rec.analysis_context_source = context_source
     rec.evidence_references = []
@@ -369,9 +380,16 @@ def _analyze_unit(
         force,
     )
     knowledge_prompt = _compose_knowledge_prompt(knowledge, glossary)
-    analysis_result = _coerce_analysis_result(
-        _call_analyze(analyze_failure, rec.error_code, err_msg, snippet, knowledge_prompt)
-    )
+    with copilot_client.egress_audit_context(
+        actor_id=getattr(job, "owner_id", "") or "system",
+        actor_login=getattr(job, "owner_login", "") or "system",
+        product_code=rec.product_code,
+        redaction_hits=redaction_hits,
+        purpose="diagnosis",
+    ):
+        analysis_result = _coerce_analysis_result(
+            _call_analyze(analyze_failure, rec.error_code, err_msg, snippet, knowledge_prompt)
+        )
     root, solution, source = analysis_result.as_tuple()
     root, solution = _apply_exact_knowledge_fallback(rec, knowledge, root, solution)
     job.llm_metrics.merge(analysis_result.metrics)

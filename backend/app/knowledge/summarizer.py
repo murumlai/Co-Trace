@@ -206,7 +206,7 @@ class LlmSectionSummarizer:
 
     def summarize(self, section: ExtractedSection, source_filename: str) -> KnowledgeSection:
         try:
-            scrubbed_section, _ = redact_extracted_section(section)
+            scrubbed_section, redaction_outcome = redact_extracted_section(section)
         except RedactionPolicyError as exc:
             log.warning(
                 "Blocked knowledge section %s (%s) due to redaction policy error: %s",
@@ -265,7 +265,14 @@ class LlmSectionSummarizer:
             raise ProductKnowledgeError(
                 f"Document section '{scrubbed_section.section_id}' blocked by pre-send DLP gate ({summary})."
             )
-        content = self._chat(system_prompt, user_prompt)
+        from .. import copilot_client  # noqa: PLC0415
+
+        with copilot_client.egress_audit_context(
+            product_code=scrubbed_section.product_code,
+            redaction_hits=redaction_outcome.hits,
+            purpose="knowledge_summarization",
+        ):
+            content = self._chat(system_prompt, user_prompt)
         parsed = _parse_summary_json(content)
         warnings: list[str] = []
         if not parsed.get("summary"):

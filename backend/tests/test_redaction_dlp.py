@@ -193,3 +193,101 @@ class TestFailClosedPreSendDlpGate:
         assert result.source == "stub"
         assert "AI egress blocked by DLP gate" in result.suggested_solution
         assert any(e["action"] == "ai.egress_blocked" for e in audit_capture.events)
+
+
+class TestAiEgressAuditAndProductionBudgets:
+    def test_complete_emits_ai_egress_audit_metadata_without_raw_prompt(
+        self, monkeypatch, audit_capture
+    ):
+        from app.analyzer import analyze_job
+        from app.job_registry import Job
+        from app.models import UnitRecord
+
+        class _FakeTransport:
+            def complete(self, system_prompt, user_prompt, model):  # noqa: ARG002
+                return copilot_client.CopilotCompletion(
+                    text=json.dumps({
+                        "root_cause": "12V VRM droop on socket U12",
+                        "suggested_solution": "Inspect pogo pin P12",
+                        "confidence": 0.9,
+                        "root_cause_category": "power",
+                        "needs_more_evidence": False,
+                    }),
+                    input_tokens=142,
+                    output_tokens=38,
+                )
+
+        monkeypatch.setattr(settings, "LLM_PROVIDER", "copilot_http")
+        monkeypatch.setattr(settings, "COPILOT_ENABLE_MINI_ENRICH", False)
+        monkeypatch.setattr(copilot_client, "is_available", lambda: True)
+        monkeypatch.setattr(copilot_client, "is_http_available", lambda: True)
+        monkeypatch.setattr(copilot_client, "_get_transport", lambda: _FakeTransport())
+
+        rec = UnitRecord(
+            unit_id="u-egress",
+            serial_number="SN-1",
+            product_code="M79060-001",
+            result="FAIL",
+            error_code="E_PWR",
+            error_message="Voltage droop on 10.1.2.3 by user=alice",
+            debug_excerpt="12V rail dropped on 10.1.2.3 lot_id=L998877",
+            run_folder="u-egress",
+        )
+        job = Job(job_id="job-egress", owner_id="sub-alice", owner_login="alice", records=[rec])
+
+        analyze_job(job, analyze_failure=copilot_client.analyze_with_metrics)
+
+        egress_events = [e for e in audit_capture.events if e["action"] == "ai.egress"]
+        assert len(egress_events) == 1
+        ev = egress_events[0]
+        assert ev["outcome"] == "success"
+        assert ev["actor_id"] == "sub-alice"
+        meta = ev["metadata"]
+        assert meta["actor_id"] == "sub-alice"
+        assert meta["product_code"] == "M79060-001"
+        assert meta["model"] == settings.COPILOT_REASONING_MODEL
+        assert len(meta["prompt_sha256"]) == 64
+        assert meta["input_chars"] > 0
+        assert meta["input_tokens"] == 142
+        assert meta["output_tokens"] == 38
+        assert meta["redaction_hits"] >= 3
+        # Raw prompt / log content must never appear in audit record.
+        raw_dump = json.dumps(ev)
+        assert "12V rail dropped" not in raw_dump
+        assert "10.1.2.3" not in raw_dump
+        assert "L998877" not in raw_dump
+
+    def test_production_prompt_budgets_tighten_defaults_and_enforce_ceiling(
+        self, monkeypatch, audit_capture
+    ):
+        from app.config import Settings
+
+        cfg = Settings()
+        cfg.ENVIRONMENT = "production"
+        cfg.DEBUG_EXCERPT_CHAR_BUDGET = 6000
+        cfg.FTRUNNER_SNIPPET_CHAR_BUDGET = 2000
+        cfg.PRODUCT_KNOWLEDGE_MAX_CONTEXT_CHARS = 4000
+        cfg.PRODUCT_KNOWLEDGE_TOP_K = 4
+        cfg.PRODUCT_ACRONYM_MAX_PROMPT_ENTRIES = 40
+        cfg.AI_MAX_PROMPT_CHARS = 24000
+
+        cfg.apply_production_prompt_budgets()
+        assert cfg.DEBUG_EXCERPT_CHAR_BUDGET == 4000
+        assert cfg.FTRUNNER_SNIPPET_CHAR_BUDGET == 1500
+        assert cfg.PRODUCT_KNOWLEDGE_MAX_CONTEXT_CHARS == 2500
+        assert cfg.PRODUCT_KNOWLEDGE_TOP_K == 3
+        assert cfg.PRODUCT_ACRONYM_MAX_PROMPT_ENTRIES == 25
+        assert cfg.AI_MAX_PROMPT_CHARS == 12000
+
+        # Hard prompt ceiling blocks oversized prompts fail-closed before transport.
+        monkeypatch.setattr(settings, "AI_MAX_PROMPT_CHARS", 100)
+        monkeypatch.setattr(settings, "LLM_PROVIDER", "copilot_http")
+        monkeypatch.setattr(copilot_client, "is_http_available", lambda: True)
+        with pytest.raises(copilot_client.CopilotEgressBlockedError, match="AI_MAX_PROMPT_CHARS"):
+            copilot_client.complete("sys", "x" * 150, "claude-sonnet-5.5")
+        assert any(
+            e["action"] == "ai.egress_blocked"
+            and "prompt_budget_exceeded" in (e["metadata"].get("reasons") or [])
+            for e in audit_capture.events
+        )
+
