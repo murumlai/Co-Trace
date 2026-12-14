@@ -275,6 +275,11 @@ class Settings:
     PRODUCT_KNOWLEDGE_PLAYBOOKS_FILE: str = os.getenv(
         "PRODUCT_KNOWLEDGE_PLAYBOOKS_FILE", _repo_path("admin_playbooks.json")
     )
+    PRODUCT_KNOWLEDGE_INTEGRITY_FILE: str = os.getenv(
+        "PRODUCT_KNOWLEDGE_INTEGRITY_FILE", _repo_path("knowledge_integrity.json")
+    )
+    KNOWLEDGE_INTEGRITY_ENABLED: bool = _env_flag("KNOWLEDGE_INTEGRITY_ENABLED", True)
+    KNOWLEDGE_INTEGRITY_KEY: str = os.getenv("KNOWLEDGE_INTEGRITY_KEY", "").strip()
     # Source folders scanned for supporting product documents. Both are optional.
     PRODUCT_KNOWLEDGE_SOURCE_DIRS: list[str] = [
         p for p in os.getenv(
@@ -392,6 +397,10 @@ class Settings:
             if len((self.JWT_SECRET or "").encode("utf-8")) < 32:
                 raise RuntimeError(
                     "JWT_SECRET must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
+                )
+            if (self.KNOWLEDGE_INTEGRITY_KEY or "").strip() and len(self.KNOWLEDGE_INTEGRITY_KEY.encode("utf-8")) < 32:
+                raise RuntimeError(
+                    "KNOWLEDGE_INTEGRITY_KEY must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
                 )
             if not self.COOKIE_SECURE:
                 raise RuntimeError(

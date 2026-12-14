@@ -169,6 +169,9 @@ class SourceDocument(BaseModel):
     content_hash: str = ""
     size_bytes: int = 0
     source_root: str = ""
+    uploaded_by: Optional[str] = None
+    uploaded_at: Optional[str] = None
+    source_origin: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -227,6 +230,9 @@ class SourceDocumentMeta(BaseModel):
     size_bytes: int = 0
     section_count: int = 0
     source_root: str = ""
+    uploaded_by: Optional[str] = None
+    uploaded_at: Optional[str] = None
+    source_origin: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
 

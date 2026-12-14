@@ -47,16 +47,36 @@ class KnowledgeIngestionService:
     def store(self) -> KnowledgeStore:
         return self._store
 
-    def rebuild(self, progress: IngestionProgress | None = None) -> KnowledgeManifest:
+    def rebuild(
+        self,
+        progress: IngestionProgress | None = None,
+        *,
+        triggered_by: str | None = None,
+    ) -> KnowledgeManifest:
         """Rebuild the pack from the configured source directories."""
         docs = parsing.scan_source_documents()
-        return self.build(docs, progress=progress)
+        return self.build(
+            docs,
+            progress=progress,
+            uploaded_by=triggered_by,
+            source_origin="rebuild",
+        )
 
     def build(
         self,
         docs: list[SourceDocument],
         progress: IngestionProgress | None = None,
+        *,
+        uploaded_by: str | None = None,
+        uploaded_at: str | None = None,
+        source_origin: str | None = None,
+        target_filename: str | None = None,
     ) -> KnowledgeManifest:
+        existing_manifest = self._store.load_manifest()
+        existing_by_id: dict[str, SourceDocumentMeta] = {
+            m.doc_id: m for m in (existing_manifest.documents if existing_manifest else [])
+        }
+        now = uploaded_at or _now()
         sections: list[KnowledgeSection] = []
         doc_metas: list[SourceDocumentMeta] = []
         warnings: list[str] = []
@@ -65,6 +85,24 @@ class KnowledgeIngestionService:
             progress(0, total, f"Ingesting {total} document(s)")
 
         for i, doc in enumerate(docs, start=1):
+            prior = existing_by_id.get(doc.doc_id)
+            is_target = bool(
+                target_filename
+                and doc.filename.casefold() == target_filename.casefold()
+            )
+            if is_target:
+                doc_uploaded_by = doc.uploaded_by or uploaded_by
+                doc_uploaded_at = doc.uploaded_at or now
+                doc_source_origin = doc.source_origin or source_origin or "ui_upload"
+            elif prior is not None and (prior.uploaded_by or prior.uploaded_at or prior.source_origin):
+                doc_uploaded_by = doc.uploaded_by or prior.uploaded_by or uploaded_by
+                doc_uploaded_at = doc.uploaded_at or prior.uploaded_at or now
+                doc_source_origin = doc.source_origin or prior.source_origin or source_origin or "directory_scan"
+            else:
+                doc_uploaded_by = doc.uploaded_by or uploaded_by or "system"
+                doc_uploaded_at = doc.uploaded_at or now
+                doc_source_origin = doc.source_origin or source_origin or "directory_scan"
+
             meta = SourceDocumentMeta(
                 doc_id=doc.doc_id,
                 filename=doc.filename,
@@ -73,6 +111,9 @@ class KnowledgeIngestionService:
                 category=doc.category,
                 size_bytes=doc.size_bytes,
                 source_root=doc.source_root,
+                uploaded_by=doc_uploaded_by,
+                uploaded_at=doc_uploaded_at,
+                source_origin=doc_source_origin,
                 warnings=list(doc.warnings),
             )
             try:

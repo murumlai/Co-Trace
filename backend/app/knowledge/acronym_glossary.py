@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ..config import settings
 from ..models import UnitRecord
+from .integrity import GroundingIntegrityVerifier, resolve_integrity_verifier
 from .models import MakerCheckerViolationError, RevisionNotFoundError, actors_match
 
 log = logging.getLogger("cotrace.acronyms")
@@ -349,12 +350,27 @@ def _glossary_hash(pairs: list[tuple[str, str]]) -> str:
 class AcronymGlossaryStore:
     """File-backed reader/writer for ``product_acronyms.json``."""
 
-    def __init__(self, path: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str | None = None,
+        *,
+        integrity_verifier: GroundingIntegrityVerifier | None = None,
+    ) -> None:
         self.path = path or settings.PRODUCT_ACRONYM_GLOSSARY_FILE
         self._lock = threading.RLock()
         self._cache: AcronymGlossary | None = None
         self._loaded_mtime: float | None = None
         self._pending_dedupe_count = 0
+        self._verifier: GroundingIntegrityVerifier = resolve_integrity_verifier(
+            self.path, integrity_verifier
+        )
+
+    @property
+    def integrity_verifier(self) -> GroundingIntegrityVerifier:
+        return self._verifier
+
+    def verify_integrity(self) -> bool:
+        return self._verifier.verify_artifact(self.path, key="product_acronyms.json")
 
     # --- loading -------------------------------------------------------------
 
@@ -366,6 +382,12 @@ class AcronymGlossaryStore:
 
     def _ensure_loaded(self) -> AcronymGlossary:
         with self._lock:
+            if os.path.exists(self.path) and not self._verifier.verify_artifact(
+                self.path, key="product_acronyms.json"
+            ):
+                self._cache = None
+                self._loaded_mtime = None
+                return AcronymGlossary()
             mtime = self._mtime()
             if self._cache is None or mtime != self._loaded_mtime:
                 loaded = self._load()
@@ -453,6 +475,7 @@ class AcronymGlossaryStore:
                     os.remove(tmp)
                 except OSError:
                     pass
+        self._verifier.sign_artifact(self.path, key="product_acronyms.json")
         self._cache = glossary
         self._loaded_mtime = self._mtime()
 

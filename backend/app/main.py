@@ -60,6 +60,7 @@ from .dependencies import (
     get_registry,
 )
 from .knowledge import parsing
+from .knowledge.integrity import verify_all_grounding_artifacts
 from .knowledge.models import (
     MakerCheckerViolationError,
     PlaybookCreateRequest,
@@ -84,6 +85,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     from . import copilot_client  # noqa: PLC0415
 
     settings.validate_enterprise_only()
+    verify_all_grounding_artifacts(raise_on_failure=(settings.ENVIRONMENT == "production"))
     log.info(
         "Backend started. Provider: %s. Debug: %s. Work dir: %s. Copilot auth mode: %s. Copilot token configured: %s. Copilot CLI configured: %s.",
         settings.LLM_PROVIDER,
@@ -1480,7 +1482,14 @@ async def knowledge_upload(
                 "message": f"Kept existing {existing['filename']}; knowledge already exists.",
             }
         job = _create_knowledge_job("upload", existing["filename"])
-        background.add_task(_run_uploaded_document_knowledge_job, job["job_id"], ingestion, retriever, dest)
+        background.add_task(
+            _run_uploaded_document_knowledge_job,
+            job["job_id"],
+            ingestion,
+            retriever,
+            dest,
+            user.login,
+        )
         return {
             "filename": existing["filename"],
             "job_id": job["job_id"],
@@ -1505,7 +1514,14 @@ async def knowledge_upload(
         raise HTTPException(400, f"Could not store document: {exc}") from exc
     log.info("Product doc uploaded: %s (%s bytes).", os.path.basename(dest), size)
     job = _create_knowledge_job("upload", os.path.basename(dest))
-    background.add_task(_run_uploaded_document_knowledge_job, job["job_id"], ingestion, retriever, dest)
+    background.add_task(
+        _run_uploaded_document_knowledge_job,
+        job["job_id"],
+        ingestion,
+        retriever,
+        dest,
+        user.login,
+    )
     _audit(
         request,
         user,
@@ -1540,7 +1556,7 @@ def knowledge_rebuild(
     ingestion: Any = Depends(get_knowledge_ingestion),
     retriever: Any = Depends(get_knowledge_retriever),
 ) -> dict:
-    manifest = _rebuild_knowledge(ingestion, retriever)
+    manifest = _rebuild_knowledge(ingestion, retriever, triggered_by=user.login)
     _audit(request, user, action="knowledge.rebuild", resource_type="knowledge_pack", resource_id="pack")
     return {"manifest": manifest}
 
@@ -1606,9 +1622,17 @@ def knowledge_delete_pack(
     return {"ok": True}
 
 
-def _rebuild_knowledge(ingestion: Any, retriever: Any) -> dict | None:
+def _rebuild_knowledge(
+    ingestion: Any,
+    retriever: Any,
+    *,
+    triggered_by: str | None = None,
+) -> dict | None:
     try:
-        manifest = ingestion.rebuild()
+        try:
+            manifest = ingestion.rebuild(triggered_by=triggered_by)
+        except TypeError:
+            manifest = ingestion.rebuild()
     except ProductKnowledgeError as exc:
         raise HTTPException(503, str(exc)) from exc
     retriever.invalidate()
@@ -1620,12 +1644,22 @@ def _build_uploaded_document_knowledge(
     retriever: Any,
     path: str,
     progress: Any | None = None,
+    uploaded_by: str | None = None,
 ) -> dict | None:
     source_dirs = [*settings.PRODUCT_KNOWLEDGE_SOURCE_DIRS, settings.PRODUCT_KNOWLEDGE_DOCS_DIR]
     docs = parsing.scan_source_documents(source_dirs=source_dirs)
     try:
         if hasattr(ingestion, "build"):
-            manifest = ingestion.build(docs, progress=progress)
+            try:
+                manifest = ingestion.build(
+                    docs,
+                    progress=progress,
+                    uploaded_by=uploaded_by,
+                    source_origin="ui_upload",
+                    target_filename=os.path.basename(path),
+                )
+            except TypeError:
+                manifest = ingestion.build(docs, progress=progress)
         else:
             manifest = ingestion.rebuild()
     except ProductKnowledgeError as exc:
@@ -1674,7 +1708,11 @@ def _copy_knowledge_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_uploaded_document_knowledge_job(
-    job_id: str, ingestion: Any, retriever: Any, path: str
+    job_id: str,
+    ingestion: Any,
+    retriever: Any,
+    path: str,
+    uploaded_by: str | None = None,
 ) -> None:
     filename = os.path.basename(path)
     _update_knowledge_job(
@@ -1693,7 +1731,13 @@ def _run_uploaded_document_knowledge_job(
         )
 
     try:
-        manifest = _build_uploaded_document_knowledge(ingestion, retriever, path, progress=progress)
+        manifest = _build_uploaded_document_knowledge(
+            ingestion,
+            retriever,
+            path,
+            progress=progress,
+            uploaded_by=uploaded_by,
+        )
     except Exception as exc:  # noqa: BLE001 - surface ingestion failures through job status
         detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
         log.exception("Knowledge upload job %s failed for %s.", job_id[:8], filename)

@@ -8,6 +8,7 @@ import threading
 from datetime import datetime, timezone
 
 from ..config import settings
+from .integrity import GroundingIntegrityVerifier, resolve_integrity_verifier
 from .models import (
     AdminPlaybookEntry,
     MakerCheckerViolationError,
@@ -61,9 +62,24 @@ def _has_content_changes(entry: AdminPlaybookEntry, updates: dict[str, object]) 
 
 
 class AdminPlaybookStore:
-    def __init__(self, path: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str | None = None,
+        *,
+        integrity_verifier: GroundingIntegrityVerifier | None = None,
+    ) -> None:
         self.path = path or settings.PRODUCT_KNOWLEDGE_PLAYBOOKS_FILE
         self._lock = threading.Lock()
+        self._verifier: GroundingIntegrityVerifier = resolve_integrity_verifier(
+            self.path, integrity_verifier
+        )
+
+    @property
+    def integrity_verifier(self) -> GroundingIntegrityVerifier:
+        return self._verifier
+
+    def verify_integrity(self) -> bool:
+        return self._verifier.verify_artifact(self.path, key="admin_playbooks.json")
 
     def list_entries(
         self,
@@ -236,6 +252,8 @@ class AdminPlaybookStore:
     def _load(self) -> list[AdminPlaybookEntry]:
         if not os.path.exists(self.path):
             return []
+        if not self._verifier.verify_artifact(self.path, key="admin_playbooks.json"):
+            return []
         try:
             with open(self.path, encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -259,3 +277,4 @@ class AdminPlaybookStore:
         finally:
             if os.path.exists(temporary):
                 os.remove(temporary)
+        self._verifier.sign_artifact(self.path, key="admin_playbooks.json")
