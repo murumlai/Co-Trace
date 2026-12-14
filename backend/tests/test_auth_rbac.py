@@ -173,6 +173,12 @@ class TestProductionFailClosedStartup:
         cfg = self._prod_settings()
         cfg.validate_enterprise_only()
 
+    def test_default_auth_mode_fails_closed_to_entra_oidc(self, monkeypatch):
+        monkeypatch.delenv("AUTH_MODE", raising=False)
+        from app.config import Settings as _Settings
+
+        assert _Settings.AUTH_MODE == "entra_oidc"
+
     def test_production_iis_requires_proxy_shared_secret(self):
         cfg = self._prod_settings()
         cfg.IIS_PROXY_SHARED_SECRET = "short"

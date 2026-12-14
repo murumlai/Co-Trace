@@ -491,7 +491,7 @@ def get_identity_provider() -> IdentityProvider:
     """Return the active ``IdentityProvider`` for ``settings.AUTH_MODE``."""
     if _provider_override is not None:
         return _provider_override
-    mode = (settings.AUTH_MODE or "dev_local").strip().lower()
+    mode = (settings.AUTH_MODE or "entra_oidc").strip().lower()
     cached = _providers_by_mode.get(mode)
     if cached is not None:
         return cached

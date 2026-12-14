@@ -152,7 +152,7 @@ class Settings:
 
     # --- Environment, Authentication & RBAC ---
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
-    AUTH_MODE: str = os.getenv("AUTH_MODE", "dev_local").strip().lower()
+    AUTH_MODE: str = os.getenv("AUTH_MODE", "entra_oidc").strip().lower()
     RBAC_GROUP_VIEWER: list[str] = _env_csv("RBAC_GROUP_VIEWER")
     RBAC_GROUP_ENGINEER: list[str] = _env_csv("RBAC_GROUP_ENGINEER")
     RBAC_GROUP_STAKEHOLDER: list[str] = _env_csv("RBAC_GROUP_STAKEHOLDER")

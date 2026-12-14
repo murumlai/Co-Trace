@@ -8,6 +8,7 @@ import pytest
 def maintenance_credentials(monkeypatch):
     from app.config import settings
 
+    monkeypatch.setattr(settings, "AUTH_MODE", "dev_local")
     monkeypatch.setattr(settings, "ADMIN_USERNAME", "admin")
     monkeypatch.setattr(settings, "ADMIN_PASSWORD", "test-maintenance-password")
 

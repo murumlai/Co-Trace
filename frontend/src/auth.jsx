@@ -64,10 +64,15 @@ export function AuthProvider({ children }) {
       return normalized
     } catch (error) {
       if (current !== generation.current) return null
+      const hadSession = Boolean(userRef.current)
       userRef.current = null
       setUser(null)
-      setSessionExpired(error?.status === 401)
-      setAuthError(error?.message || 'Sign in with enterprise SSO to access Co-Trace.')
+      setSessionExpired(hadSession && error?.status === 401)
+      setAuthError(
+        hadSession && error?.status === 401
+          ? 'Your session has expired. Sign in again to continue.'
+          : 'Authenticate with your enterprise account to access manufacturing test logs and diagnoses.',
+      )
       return null
     } finally {
       if (current === generation.current) setChecking(false)

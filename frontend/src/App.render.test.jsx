@@ -94,7 +94,7 @@ describe('Authenticated RBAC workspace shell', () => {
     cleanup()
     apiMocks.me.mockRejectedValueOnce(Object.assign(new Error('Authentication required'), { status: 401 }))
     render(<App />)
-    await screen.findByRole('heading', { name: 'Session expired' })
+    await screen.findByRole('heading', { name: 'Sign in to Co-Trace' })
     expect(screen.getByRole('button', { name: 'Sign in with Enterprise SSO' })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: 'Upload test logs' })).toBeNull()
   })
