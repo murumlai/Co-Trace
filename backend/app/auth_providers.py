@@ -33,6 +33,9 @@ from .auth import (
     ROLE_MANAGER,
     ROLE_VIEWER,
     SHARED_WORKSPACE_ID,
+    SessionLifecycleStore,
+    effective_session_ttl,
+    get_session_store,
 )
 from .config import settings
 
@@ -79,9 +82,15 @@ def _extract_login(raw_user: str) -> str:
 class DevLocalIdentityProvider:
     """Local development provider (strictly forbidden when ENVIRONMENT=production)."""
 
+    def __init__(self, *, session_store: SessionLifecycleStore | None = None) -> None:
+        self._session_store = session_store
+
     @property
     def mode(self) -> str:
         return "dev_local"
+
+    def _store(self) -> SessionLifecycleStore:
+        return self._session_store if self._session_store is not None else get_session_store()
 
     def authenticate(self, request: Request) -> AuthenticatedUser | None:
         session = request.cookies.get(settings.SESSION_COOKIE_NAME)
@@ -99,17 +108,27 @@ class DevLocalIdentityProvider:
                     and payload.get("login") == (settings.ADMIN_USERNAME or "admin")
                     and payload.get("is_admin") is True
                 ):
-                    return AuthenticatedUser(
-                        login=settings.ADMIN_USERNAME or "admin",
-                        github_id=SHARED_WORKSPACE_ID,
-                        subject_id=SHARED_WORKSPACE_ID,
-                        is_admin=True,
-                        roles=(ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER),
-                        auth_method="admin_shared",
-                        session_id=payload.get("jti"),
-                        auth_time=payload.get("auth_time") or payload.get("iat"),
-                        name="Administrator",
-                    )
+                    roles = (ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER)
+                    jti = payload.get("jti")
+                    if jti and not self._store().touch_and_validate(
+                        str(jti),
+                        roles=roles,
+                        exp=payload.get("exp"),
+                    ):
+                        # Revoked or idle-expired admin session drops elevation.
+                        pass
+                    else:
+                        return AuthenticatedUser(
+                            login=settings.ADMIN_USERNAME or "admin",
+                            github_id=SHARED_WORKSPACE_ID,
+                            subject_id=SHARED_WORKSPACE_ID,
+                            is_admin=True,
+                            roles=roles,
+                            auth_method="admin_shared",
+                            session_id=str(jti) if jti else None,
+                            auth_time=payload.get("auth_time") or payload.get("iat"),
+                            name="Administrator",
+                        )
             except InvalidTokenError:
                 pass
         return AuthenticatedUser(
@@ -245,14 +264,19 @@ class EntraOidcIdentityProvider:
         role_mapper: GroupRoleMapper | None = None,
         jwks_fetcher: JwksFetcher | None = None,
         token_exchanger: TokenExchanger | None = None,
+        session_store: SessionLifecycleStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._role_mapper = role_mapper
         self._jwks_fetcher = jwks_fetcher
         self._token_exchanger = token_exchanger
+        self._session_store = session_store
         self._clock = clock
         self._jwks_lock = threading.Lock()
         self._jwks_cache: tuple[str, dict[str, Any], float] | None = None
+
+    def _store(self) -> SessionLifecycleStore:
+        return self._session_store if self._session_store is not None else get_session_store()
 
     @property
     def mode(self) -> str:
@@ -525,7 +549,8 @@ class EntraOidcIdentityProvider:
     def issue_session_token(self, user: AuthenticatedUser) -> str:
         signing_secret = self._require_signing_secret()
         now = int(self._clock())
-        ttl = settings.SESSION_TTL_S
+        ttl = effective_session_ttl(user.roles)
+        jti = user.session_id or uuid.uuid4().hex
         payload = {
             "sub": user.subject_id,
             "login": user.login,
@@ -535,7 +560,7 @@ class EntraOidcIdentityProvider:
             "groups": list(user.groups),
             "is_admin": user.is_admin,
             "amr": "entra_oidc",
-            "jti": user.session_id or uuid.uuid4().hex,
+            "jti": jti,
             "iat": now,
             "auth_time": user.auth_time or now,
             "exp": now + ttl,
@@ -567,6 +592,10 @@ class EntraOidcIdentityProvider:
         if not roles:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Session has no authorized roles")
 
+        jti = str(payload["jti"])
+        if not self._store().touch_and_validate(jti, roles=roles, exp=payload.get("exp")):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session has been revoked or timed out")
+
         return AuthenticatedUser(
             login=str(payload["login"]),
             subject_id=str(payload["sub"]),
@@ -576,6 +605,6 @@ class EntraOidcIdentityProvider:
             roles=roles,
             groups=groups,
             auth_method="entra_oidc",
-            session_id=str(payload["jti"]),
+            session_id=jti,
             auth_time=payload.get("auth_time") or payload.get("iat"),
         )

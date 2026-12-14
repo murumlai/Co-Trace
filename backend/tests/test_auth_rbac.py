@@ -17,11 +17,14 @@ from jwt.algorithms import RSAAlgorithm
 from app.auth import (
     AuthenticatedUser,
     GroupRoleMapper,
+    MAX_PRIVILEGED_SESSION_TTL_S,
     ROLE_ADMIN,
     ROLE_CURATOR,
     ROLE_ENGINEER,
     ROLE_MANAGER,
     ROLE_VIEWER,
+    SessionLifecycleStore,
+    effective_session_ttl,
     get_identity_provider,
     map_groups_to_roles,
     require_roles,
@@ -510,3 +513,162 @@ class TestEntraOidcIdentityProvider:
         client = TestClient(fastapi_app)
         assert client.get("/api/auth/login", follow_redirects=False).status_code == 404
         assert client.get("/api/auth/callback?code=a&state=b", follow_redirects=False).status_code == 404
+
+
+class TestSessionLifecycleAndAdminHardening:
+    def test_production_rejects_admin_password_and_excessive_admin_ttl(self):
+        cfg = Settings()
+        cfg.ENVIRONMENT = "production"
+        cfg.AUTH_MODE = "iis_headers"
+        cfg.IIS_PROXY_SHARED_SECRET = "p" * 32
+        cfg.IIS_TRUSTED_PROXY_IPS = ["127.0.0.1"]
+        cfg.LLM_PROVIDER = "offline_stub"
+        cfg.JWT_SECRET = "s" * 48
+        cfg.COOKIE_SECURE = True
+        cfg.ADMIN_PASSWORD = "legacy-password"
+        with pytest.raises(RuntimeError, match="ADMIN_PASSWORD is retired"):
+            cfg.validate_security_posture()
+
+        cfg.ADMIN_PASSWORD = ""
+        cfg.ADMIN_SESSION_TTL_S = 28801
+        with pytest.raises(RuntimeError, match="ADMIN_SESSION_TTL_S must be between"):
+            cfg.validate_security_posture()
+
+    def test_privileged_session_ttl_is_capped_at_8_hours(self, monkeypatch):
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "SESSION_TTL_S", 60 * 60 * 24 * 30)
+        monkeypatch.setattr(settings, "ADMIN_SESSION_TTL_S", 60 * 60 * 8)
+        assert effective_session_ttl((ROLE_ADMIN,)) == MAX_PRIVILEGED_SESSION_TTL_S
+        assert effective_session_ttl((ROLE_CURATOR,)) == MAX_PRIVILEGED_SESSION_TTL_S
+        assert effective_session_ttl((ROLE_ENGINEER,)) == 60 * 60 * 24 * 30
+
+    def test_revocation_persists_across_store_reloads(self, tmp_path):
+        rev_file = str(tmp_path / "revoked.json")
+        now = [10_000.0]
+        store1 = SessionLifecycleStore(rev_file, clock=lambda: now[0])
+        store1.revoke("jti-abc", exp=now[0] + 3600)
+        assert store1.is_revoked("jti-abc") is True
+
+        # Fresh instance simulates process restart reading from disk.
+        store2 = SessionLifecycleStore(rev_file, clock=lambda: now[0] + 10)
+        assert store2.is_revoked("jti-abc") is True
+        assert store2.touch_and_validate("jti-abc", roles=(ROLE_ADMIN,)) is False
+
+    def test_idle_timeout_and_role_downgrade_revoke_session(self, tmp_path):
+        rev_file = str(tmp_path / "revoked_idle.json")
+        now = [20_000.0]
+        store = SessionLifecycleStore(rev_file, clock=lambda: now[0])
+
+        assert store.touch_and_validate("jti-1", roles=(ROLE_ENGINEER,), idle_timeout_s=1800) is True
+        now[0] += 1000
+        assert store.touch_and_validate("jti-1", roles=(ROLE_ENGINEER,), idle_timeout_s=1800) is True
+        now[0] += 1801
+        assert store.touch_and_validate("jti-1", roles=(ROLE_ENGINEER,), idle_timeout_s=1800) is False
+        assert store.is_revoked("jti-1") is True
+
+        assert store.touch_and_validate("jti-2", roles=(ROLE_ADMIN, ROLE_ENGINEER), idle_timeout_s=1800) is True
+        assert store.revoke_on_role_downgrade("jti-2", (ROLE_ENGINEER,)) is True
+        assert store.is_revoked("jti-2") is True
+
+    def test_admin_login_returns_410_gone_in_production_and_sso_modes(self, monkeypatch):
+        from app.config import settings
+        from app.main import app as fastapi_app, get_rate_limiter
+
+        get_rate_limiter().reset()
+        client = TestClient(fastapi_app)
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+        resp = client.post("/api/auth/admin/login", json={"username": "admin", "password": "pw"})
+        assert resp.status_code == 410
+
+        monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+        monkeypatch.setattr(settings, "AUTH_MODE", "iis_headers")
+        resp2 = client.post("/api/auth/admin/login", json={"username": "admin", "password": "pw"})
+        assert resp2.status_code == 410
+
+    def test_logout_revokes_session_preventing_cookie_replay(self, tmp_path, monkeypatch):
+        from app.auth import set_session_store
+        from app.config import settings
+        from app.main import app as fastapi_app, get_rate_limiter
+
+        get_rate_limiter().reset()
+        rev_store = SessionLifecycleStore(str(tmp_path / "logout_revoked.json"))
+        set_session_store(rev_store)
+        monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+        monkeypatch.setattr(settings, "AUTH_MODE", "entra_oidc")
+        monkeypatch.setattr(settings, "JWT_SECRET", "k" * 48)
+
+        provider = EntraOidcIdentityProvider(session_store=rev_store)
+        user = AuthenticatedUser(
+            login="alice",
+            subject_id="sub-alice",
+            roles=(ROLE_ADMIN,),
+            auth_method="entra_oidc",
+            session_id="jti-replay-test",
+            auth_time=int(time.time()),
+        )
+        token = provider.issue_session_token(user)
+        fastapi_app.dependency_overrides[get_identity_provider] = lambda: provider
+        client = TestClient(fastapi_app)
+        try:
+            headers = {"Cookie": f"{settings.SESSION_COOKIE_NAME}={token}"}
+            assert client.get("/api/me", headers=headers).status_code == 200
+            assert client.post("/api/logout", headers=headers).status_code == 200
+            # Replaying the exact same cookie after logout must fail with 401.
+            assert client.get("/api/me", headers=headers).status_code == 401
+        finally:
+            fastapi_app.dependency_overrides.pop(get_identity_provider, None)
+
+    def test_destructive_delete_requires_recent_step_up_auth(self, monkeypatch):
+        from app.config import settings
+        from app.main import app as fastapi_app, get_rate_limiter
+
+        get_rate_limiter().reset()
+        monkeypatch.setattr(settings, "STEP_UP_MAX_AGE_S", 300)
+
+        stale_admin = AuthenticatedUser(
+            login="admin",
+            subject_id="sub-admin",
+            roles=(ROLE_ADMIN,),
+            auth_method="entra_oidc",
+            auth_time=int(time.time()) - 600,
+        )
+        fresh_admin = AuthenticatedUser(
+            login="admin",
+            subject_id="sub-admin",
+            roles=(ROLE_ADMIN,),
+            auth_method="entra_oidc",
+            auth_time=int(time.time()),
+        )
+        client = TestClient(fastapi_app)
+        try:
+            fastapi_app.dependency_overrides[require_user] = lambda: stale_admin
+            resp = client.delete("/api/cache/analysis/some-key")
+            assert resp.status_code == 401
+            assert "step-up" in resp.json()["detail"].lower()
+
+            fastapi_app.dependency_overrides[require_user] = lambda: fresh_admin
+            resp2 = client.delete("/api/cache/analysis/some-key")
+            assert resp2.status_code == 200
+        finally:
+            fastapi_app.dependency_overrides.pop(require_user, None)
+
+    def test_rate_limit_middleware_returns_429_with_retry_after(self, monkeypatch):
+        from app.config import settings
+        from app.main import app as fastapi_app, get_rate_limiter
+
+        get_rate_limiter().reset()
+        monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", True)
+        monkeypatch.setattr(settings, "RATE_LIMIT_WINDOW_S", 60)
+        monkeypatch.setattr(settings, "RATE_LIMIT_MAX_REQUESTS", 3)
+
+        client = TestClient(fastapi_app)
+        try:
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/health").status_code == 200
+            limited = client.get("/api/health")
+            assert limited.status_code == 429
+            assert "retry-after" in limited.headers
+        finally:
+            get_rate_limiter().reset()

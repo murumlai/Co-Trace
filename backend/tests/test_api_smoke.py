@@ -117,6 +117,18 @@ class TestAdminLoginRoute:
         )
         assert resp.status_code == 503
 
+    def test_admin_login_retired_in_production_410(self, client, monkeypatch):
+        import app.config as cfg
+
+        monkeypatch.setattr(cfg.settings, "ENVIRONMENT", "production")
+        client.cookies.clear()
+
+        resp = client.post(
+            "/api/auth/admin/login",
+            json={"username": "admin", "password": "anything"},
+        )
+        assert resp.status_code == 410
+
 
 class TestAuthGuards:
     @pytest.mark.parametrize("session", [None, "invalid_token_xxx"])

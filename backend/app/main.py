@@ -26,8 +26,19 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 
 from . import aggregator, comparison
-from .auth import AuthenticatedUser, get_auth, get_identity_provider, require_admin, require_user
+from .auth import (
+    AuthenticatedUser,
+    ROLE_ADMIN,
+    effective_session_ttl,
+    get_auth,
+    get_identity_provider,
+    get_session_store,
+    require_admin,
+    require_recent_auth,
+    require_user,
+)
 from .auth_providers import EntraOidcIdentityProvider
+from .rate_limit import SlidingWindowRateLimiter
 from .config import settings
 from .dependencies import (
     get_analysis_cache,
@@ -87,15 +98,62 @@ app.add_middleware(
 )
 
 
+_rate_limiter = SlidingWindowRateLimiter()
+
+
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    return _rate_limiter
+
+
+def _rate_limit_key(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    user_hdr = (request.headers.get(settings.IIS_USER_HEADER) or "").strip().lower()
+    if user_hdr and settings.AUTH_MODE == "iis_headers":
+        return f"user:{user_hdr}"
+    session_cookie = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    if session_cookie and len((settings.JWT_SECRET or "").encode("utf-8")) >= 32:
+        try:
+            import jwt as _jwt  # noqa: PLC0415
+
+            payload = _jwt.decode(
+                session_cookie,
+                settings.JWT_SECRET,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
+            sub = str(payload.get("sub") or "").strip()
+            if sub:
+                return f"sub:{sub}"
+        except Exception:  # noqa: BLE001 - fall back to IP bucket
+            pass
+    return f"ip:{peer}"
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
-        origin = request.headers.get("origin")
-        allowed_origins = {*settings.CORS_ORIGINS, settings.FRONTEND_URL.rstrip("/")}
-        if (origin and origin not in allowed_origins) or (
-            not origin and request.headers.get("sec-fetch-site") == "cross-site"
-        ):
-            return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
+    if request.url.path.startswith("/api/"):
+        is_mutation = request.method not in {"GET", "HEAD", "OPTIONS"}
+        if is_mutation:
+            origin = request.headers.get("origin")
+            allowed_origins = {*settings.CORS_ORIGINS, settings.FRONTEND_URL.rstrip("/")}
+            if (origin and origin not in allowed_origins) or (
+                not origin and request.headers.get("sec-fetch-site") == "cross-site"
+            ):
+                return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
+        if settings.RATE_LIMIT_ENABLED and request.url.path != "/api/health/live":
+            bucket = "mut" if is_mutation else "read"
+            limit = settings.RATE_LIMIT_MUTATION_MAX_REQUESTS if is_mutation else settings.RATE_LIMIT_MAX_REQUESTS
+            allowed, retry_after = _rate_limiter.allow(
+                f"{bucket}:{_rate_limit_key(request)}",
+                limit=limit,
+                window_s=settings.RATE_LIMIT_WINDOW_S,
+            )
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Please retry shortly."},
+                    headers={"Retry-After": str(retry_after)},
+                )
     started = time.perf_counter()
     if settings.APP_DEBUG:
         log.debug("%s %s started.", request.method, request.url.path)
@@ -184,7 +242,7 @@ def oidc_callback(
     redirect.set_cookie(
         settings.SESSION_COOKIE_NAME,
         session_token,
-        max_age=settings.SESSION_TTL_S,
+        max_age=effective_session_ttl(user.roles),
         httponly=True,
         secure=settings.COOKIE_SECURE,
         samesite="lax",
@@ -195,7 +253,23 @@ def oidc_callback(
 
 
 @app.post("/api/logout")
-def logout(response: Response) -> dict:
+def logout(request: Request, response: Response) -> dict:
+    token = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    if token and len((settings.JWT_SECRET or "").encode("utf-8")) >= 32:
+        try:
+            import jwt as _jwt  # noqa: PLC0415
+
+            payload = _jwt.decode(
+                token,
+                settings.JWT_SECRET,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
+            jti = payload.get("jti")
+            if isinstance(jti, str) and jti.strip():
+                get_session_store().revoke(jti, exp=payload.get("exp"))
+        except Exception:  # noqa: BLE001 - still clear cookie even on malformed token
+            pass
     response.delete_cookie(
         settings.SESSION_COOKIE_NAME,
         path="/",
@@ -213,7 +287,7 @@ def admin_login(body: AdminLoginRequest, response: Response) -> dict:
     response.set_cookie(
         settings.SESSION_COOKIE_NAME,
         token,
-        max_age=settings.SESSION_TTL_S,
+        max_age=effective_session_ttl(user.roles),
         httponly=True,
         secure=settings.COOKIE_SECURE,
         samesite="lax",
@@ -612,7 +686,7 @@ def reanalyze(job_id: str, unit_id: str, user: AuthenticatedUser = Depends(requi
 
 
 @app.delete("/api/jobs/{job_id}/cache")
-def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_admin),
+def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),
                     reg: Any = Depends(get_registry),
                     cache: Any = Depends(get_analysis_cache)) -> dict:
     """Delete only the analysis cache entries used by this job's records.
@@ -706,7 +780,7 @@ def list_analysis_cache(user: AuthenticatedUser = Depends(require_user),
 
 
 @app.delete("/api/cache/analysis/{cache_key}")
-def clear_analysis_cache(cache_key: str, user: AuthenticatedUser = Depends(require_admin),
+def clear_analysis_cache(cache_key: str, user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),
                          cache: Any = Depends(get_analysis_cache)) -> dict:
     return {
         "cache_key": cache_key,
@@ -1027,7 +1101,7 @@ def knowledge_delete_document(doc_id: str,
 
 
 @app.delete("/api/knowledge")
-def knowledge_delete_pack(user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
+def knowledge_delete_pack(user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),  # noqa: ARG001
                           store: Any = Depends(get_knowledge_store),
                           retriever: Any = Depends(get_knowledge_retriever)) -> dict:
     store.delete_pack()

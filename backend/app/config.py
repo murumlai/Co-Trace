@@ -186,12 +186,25 @@ class Settings:
     COOKIE_SECURE: bool = _env_flag("COOKIE_SECURE", False)
     SESSION_COOKIE_NAME: str = os.getenv("SESSION_COOKIE_NAME", "session")
     SESSION_TTL_S: int = int(os.getenv("SESSION_TTL_S", str(60 * 60 * 24 * 30)))
+    ADMIN_SESSION_TTL_S: int = int(os.getenv("ADMIN_SESSION_TTL_S", str(60 * 60 * 8)))
+    SESSION_IDLE_TIMEOUT_S: int = int(os.getenv("SESSION_IDLE_TIMEOUT_S", str(60 * 30)))
+    STEP_UP_MAX_AGE_S: int = int(os.getenv("STEP_UP_MAX_AGE_S", str(60 * 15)))
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "admin")
     ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
+
+    # --- Rate limiting ---
+    RATE_LIMIT_ENABLED: bool = _env_flag("RATE_LIMIT_ENABLED", True)
+    RATE_LIMIT_WINDOW_S: int = int(os.getenv("RATE_LIMIT_WINDOW_S", "60"))
+    RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "300"))
+    RATE_LIMIT_MUTATION_MAX_REQUESTS: int = int(os.getenv("RATE_LIMIT_MUTATION_MAX_REQUESTS", "120"))
 
     # --- Jobs / storage ---
     WORK_DIR: str = os.getenv("WORK_DIR", os.path.join(os.getcwd(), ".cotrace_work"))
     JOB_TTL_S: int = int(os.getenv("JOB_TTL_S", str(60 * 60 * 24 * 30)))  # 30 days
+    SESSION_REVOCATION_FILE: str = os.getenv(
+        "SESSION_REVOCATION_FILE",
+        os.path.join(WORK_DIR, "revoked_sessions.json"),
+    )
 
     # --- Logging ---
     APP_DEBUG: bool = _env_flag("COTRACE_DEBUG", False) or _env_flag("APP_DEBUG", False)
@@ -334,11 +347,25 @@ class Settings:
         self.AUTH_MODE = auth_mode
 
         provider = normalize_llm_provider(self.LLM_PROVIDER)
+        if self.ADMIN_SESSION_TTL_S <= 0 or self.ADMIN_SESSION_TTL_S > 28800:
+            raise RuntimeError(
+                "ADMIN_SESSION_TTL_S must be between 1 and 28800 seconds (8 hours)."
+            )
+        if self.SESSION_IDLE_TIMEOUT_S <= 0:
+            raise RuntimeError("SESSION_IDLE_TIMEOUT_S must be greater than 0.")
+        if self.STEP_UP_MAX_AGE_S <= 0:
+            raise RuntimeError("STEP_UP_MAX_AGE_S must be greater than 0.")
+
         if env == "production":
             if auth_mode == "dev_local":
                 raise RuntimeError(
                     "AUTH_MODE='dev_local' is forbidden when ENVIRONMENT='production'. "
                     "Configure 'iis_headers' or 'entra_oidc'."
+                )
+            if (self.ADMIN_PASSWORD or "").strip():
+                raise RuntimeError(
+                    "ADMIN_PASSWORD is retired and must not be set when ENVIRONMENT='production'. "
+                    "Grant admin access exclusively via enterprise SSO groups."
                 )
             if provider == "copilot_cli":
                 raise RuntimeError(

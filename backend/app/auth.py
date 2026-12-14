@@ -1,8 +1,13 @@
 """Authentication, identity model, and 5-role RBAC authorization."""
 from __future__ import annotations
 
+import json
+import os
 import secrets
+import tempfile
+import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -176,9 +181,214 @@ def map_groups_to_roles(
     return mapper.map_groups(groups)
 
 
+MAX_PRIVILEGED_SESSION_TTL_S = 28800  # 8 hours
+
+
+def effective_session_ttl(roles: Iterable[str]) -> int:
+    """Return session TTL in seconds, capping privileged sessions at <= 8 hours."""
+    role_set = {str(r).strip().lower() for r in roles}
+    if PRIVILEGED_ROLES.intersection(role_set):
+        return max(1, min(settings.SESSION_TTL_S, settings.ADMIN_SESSION_TTL_S, MAX_PRIVILEGED_SESSION_TTL_S))
+    return max(1, settings.SESSION_TTL_S)
+
+
+class SessionLifecycleStore:
+    """Persistent server-side session revocation denylist, idle tracker, and role-downgrade guard."""
+
+    def __init__(
+        self,
+        path: str | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._explicit_path = path
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._loaded_path: str | None = None
+        self._revoked: dict[str, float] = {}
+        self._last_seen: dict[str, float] = {}
+        self._role_fingerprints: dict[str, tuple[str, ...]] = {}
+
+    def _path(self) -> str:
+        return self._explicit_path or settings.SESSION_REVOCATION_FILE
+
+    def _ensure_loaded_locked(self) -> None:
+        target = self._path()
+        if self._loaded_path == target:
+            return
+        self._loaded_path = target
+        self._revoked = {}
+        self._last_seen = {}
+        self._role_fingerprints = {}
+        if not target or not os.path.isfile(target):
+            return
+        try:
+            with open(target, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict):
+            raw_revoked = data.get("revoked")
+            if isinstance(raw_revoked, dict):
+                for jti, exp in raw_revoked.items():
+                    if isinstance(jti, str) and isinstance(exp, (int, float)):
+                        self._revoked[jti] = float(exp)
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [jti for jti, exp in self._revoked.items() if exp <= now]
+        for jti in expired:
+            self._revoked.pop(jti, None)
+        stale_idle = [
+            jti for jti, seen in self._last_seen.items()
+            if now - seen > max(settings.SESSION_IDLE_TIMEOUT_S * 4, MAX_PRIVILEGED_SESSION_TTL_S)
+        ]
+        for jti in stale_idle:
+            self._last_seen.pop(jti, None)
+            self._role_fingerprints.pop(jti, None)
+
+    def _persist_locked(self) -> None:
+        target = self._path()
+        if not target:
+            return
+        parent = os.path.dirname(target) or "."
+        os.makedirs(parent, exist_ok=True)
+        payload = {"revoked": self._revoked}
+        fd, tmp_path = tempfile.mkstemp(prefix=".revoked_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, separators=(",", ":"))
+            os.replace(tmp_path, target)
+        except OSError:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def revoke(self, jti: str, *, exp: float | None = None) -> None:
+        clean = (jti or "").strip()
+        if not clean:
+            return
+        now = self._clock()
+        until = float(exp) if exp is not None and exp > now else now + MAX_PRIVILEGED_SESSION_TTL_S
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._prune_locked(now)
+            self._revoked[clean] = until
+            self._last_seen.pop(clean, None)
+            self._role_fingerprints.pop(clean, None)
+            self._persist_locked()
+
+    def is_revoked(self, jti: str) -> bool:
+        clean = (jti or "").strip()
+        if not clean:
+            return False
+        now = self._clock()
+        with self._lock:
+            self._ensure_loaded_locked()
+            exp = self._revoked.get(clean)
+            if exp is None:
+                return False
+            if exp <= now:
+                self._revoked.pop(clean, None)
+                return False
+            return True
+
+    def touch_and_validate(
+        self,
+        jti: str,
+        *,
+        roles: Iterable[str] = (),
+        exp: float | None = None,
+        idle_timeout_s: float | None = None,
+    ) -> bool:
+        """Validate revocation, idle timeout, and role stability; update last-seen time.
+
+        Returns ``False`` (and revokes the ``jti``) on idle expiry or role downgrade.
+        """
+        clean = (jti or "").strip()
+        if not clean:
+            return True
+        now = self._clock()
+        timeout = float(settings.SESSION_IDLE_TIMEOUT_S if idle_timeout_s is None else idle_timeout_s)
+        role_tuple = tuple(sorted({str(r).strip().lower() for r in roles if str(r).strip()}))
+        with self._lock:
+            self._ensure_loaded_locked()
+            existing_revoked = self._revoked.get(clean)
+            if existing_revoked is not None and existing_revoked > now:
+                return False
+
+            last_seen = self._last_seen.get(clean)
+            if last_seen is not None and timeout > 0 and (now - last_seen) > timeout:
+                self._revoked[clean] = float(exp) if exp and exp > now else now + MAX_PRIVILEGED_SESSION_TTL_S
+                self._last_seen.pop(clean, None)
+                self._role_fingerprints.pop(clean, None)
+                self._persist_locked()
+                return False
+
+            prev_roles = self._role_fingerprints.get(clean)
+            if prev_roles is not None and role_tuple and set(role_tuple) != set(prev_roles):
+                self._revoked[clean] = float(exp) if exp and exp > now else now + MAX_PRIVILEGED_SESSION_TTL_S
+                self._last_seen.pop(clean, None)
+                self._role_fingerprints.pop(clean, None)
+                self._persist_locked()
+                return False
+
+            self._last_seen[clean] = now
+            if role_tuple:
+                self._role_fingerprints[clean] = role_tuple
+            return True
+
+    def revoke_on_role_downgrade(
+        self,
+        jti: str,
+        current_roles: Iterable[str],
+        *,
+        exp: float | None = None,
+    ) -> bool:
+        """Revoke ``jti`` if any previously granted role is no longer present in ``current_roles``."""
+        clean = (jti or "").strip()
+        if not clean:
+            return False
+        new_set = {str(r).strip().lower() for r in current_roles if str(r).strip()}
+        with self._lock:
+            self._ensure_loaded_locked()
+            prev = self._role_fingerprints.get(clean)
+            if prev is None:
+                return False
+            if not set(prev).issubset(new_set):
+                now = self._clock()
+                self._revoked[clean] = float(exp) if exp and exp > now else now + MAX_PRIVILEGED_SESSION_TTL_S
+                self._last_seen.pop(clean, None)
+                self._role_fingerprints.pop(clean, None)
+                self._persist_locked()
+                return True
+            return False
+
+    def reset(self) -> None:
+        with self._lock:
+            self._loaded_path = None
+            self._revoked.clear()
+            self._last_seen.clear()
+            self._role_fingerprints.clear()
+
+
+_session_store = SessionLifecycleStore()
+
+
+def get_session_store() -> SessionLifecycleStore:
+    return _session_store
+
+
+def set_session_store(store: SessionLifecycleStore) -> None:
+    global _session_store
+    _session_store = store
+
+
 class WorkspaceAuth:
     def create_session_token(self, user: AuthenticatedUser, auth_method: str = "admin_shared") -> str:
         now = int(time.time())
+        ttl = effective_session_ttl(user.roles)
+        jti = user.session_id or uuid.uuid4().hex
         payload = {
             "sub": user.subject_id,
             "login": user.login,
@@ -189,15 +399,19 @@ class WorkspaceAuth:
             "roles": list(user.roles),
             "groups": list(user.groups),
             "amr": auth_method,
+            "jti": jti,
             "iat": now,
             "auth_time": user.auth_time or now,
-            "exp": now + settings.SESSION_TTL_S,
+            "exp": now + ttl,
         }
-        if user.session_id:
-            payload["jti"] = user.session_id
         return jwt.encode(payload, settings.JWT_SECRET, algorithm="HS256")
 
     def authenticate_admin(self, username: str, password: str) -> AuthenticatedUser:
+        if settings.ENVIRONMENT == "production" or settings.AUTH_MODE != "dev_local":
+            raise HTTPException(
+                status.HTTP_410_GONE,
+                "Local shared-password admin login is retired. Sign in with enterprise SSO.",
+            )
         if not settings.ADMIN_PASSWORD:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Local admin login is not configured")
         if len(settings.JWT_SECRET.encode("utf-8")) < 32:
@@ -214,6 +428,7 @@ class WorkspaceAuth:
             is_admin=True,
             roles=(ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER),
             auth_method="admin_shared",
+            session_id=uuid.uuid4().hex,
             name="Administrator",
             auth_time=int(time.time()),
         )
@@ -295,3 +510,23 @@ def require_roles(*allowed_roles: str) -> Callable[..., AuthenticatedUser]:
 
 def require_admin(user: AuthenticatedUser = Depends(require_roles(ROLE_ADMIN))) -> AuthenticatedUser:
     return user
+
+
+def require_recent_auth(
+    *allowed_roles: str,
+    max_age_s: int | None = None,
+) -> Callable[..., AuthenticatedUser]:
+    """Step-up dependency requiring allowed role(s) AND recent authentication."""
+    role_dep = require_roles(*allowed_roles) if allowed_roles else require_user
+
+    def _dependency(user: AuthenticatedUser = Depends(role_dep)) -> AuthenticatedUser:
+        limit = settings.STEP_UP_MAX_AGE_S if max_age_s is None else max_age_s
+        now = int(time.time())
+        if user.auth_time is None or (now - int(user.auth_time)) > limit:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "Recent authentication (step-up) is required for this destructive action",
+            )
+        return user
+
+    return _dependency
