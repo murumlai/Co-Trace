@@ -514,6 +514,77 @@ class TestEntraOidcIdentityProvider:
         assert client.get("/api/auth/login", follow_redirects=False).status_code == 404
         assert client.get("/api/auth/callback?code=a&state=b", follow_redirects=False).status_code == 404
 
+    def test_accepts_entra_app_roles_claim_without_groups_and_enforces_mfa(self, oidc_env):
+        private_key, jwks = oidc_env
+        nonce_holder: dict[str, str] = {}
+
+        def sign_with_app_roles(app_roles: list[str], amr: list[str]) -> str:
+            now = int(time.time())
+            return jwt.encode(
+                {
+                    "iss": "https://login.microsoftonline.com/tenant-abc/v2.0",
+                    "aud": "cotrace-client",
+                    "sub": "sub-app-role",
+                    "oid": "oid-app-role",
+                    "preferred_username": "eng@intel.com",
+                    "name": "Intel Engineer",
+                    "roles": app_roles,
+                    "amr": amr,
+                    "nonce": nonce_holder["nonce"],
+                    "iat": now,
+                    "auth_time": now,
+                    "exp": now + 600,
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "entra-kid-1"},
+            )
+
+        # 1. Engineer + prefixed Manager App Roles succeed with no groups claim at all (no 200-group overage).
+        provider = EntraOidcIdentityProvider(
+            role_mapper=GroupRoleMapper({}),
+            jwks_fetcher=lambda _url: jwks,
+            token_exchanger=lambda _u, _f: {
+                "id_token": sign_with_app_roles(["engineer", "CoTrace.Manager", "UnknownRole"], ["pwd"])
+            },
+        )
+        url, tx_cookie = provider.build_login_redirect("/")
+        qs = parse_qs(urlsplit(url).query)
+        nonce_holder["nonce"] = qs["nonce"][0]
+        user, _token, _ret = provider.handle_callback(code="c1", state=qs["state"][0], tx_cookie=tx_cookie)
+        assert user.roles == (ROLE_MANAGER, ROLE_ENGINEER)
+
+        # 2. Privileged App Role (CoTrace.Admin) without MFA still fails closed with 403.
+        priv_provider = EntraOidcIdentityProvider(
+            role_mapper=GroupRoleMapper({}),
+            jwks_fetcher=lambda _url: jwks,
+            token_exchanger=lambda _u, _f: {
+                "id_token": sign_with_app_roles(["CoTrace.Admin"], ["pwd"])
+            },
+        )
+        url2, tx_cookie2 = priv_provider.build_login_redirect("/")
+        qs2 = parse_qs(urlsplit(url2).query)
+        nonce_holder["nonce"] = qs2["nonce"][0]
+        with pytest.raises(Exception) as exc_info:
+            priv_provider.handle_callback(code="c2", state=qs2["state"][0], tx_cookie=tx_cookie2)
+        assert getattr(exc_info.value, "status_code", None) == 403
+
+    def test_oidc_ssl_context_enforces_verification_and_trust_mode(self, monkeypatch):
+        import ssl
+        from app.auth_providers import _oidc_ssl_context
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "COPILOT_CA_BUNDLE", "")
+        monkeypatch.setattr(settings, "COPILOT_TLS_TRUST", "system")
+        ctx_sys = _oidc_ssl_context()
+        assert isinstance(ctx_sys, ssl.SSLContext)
+        assert ctx_sys.verify_mode == ssl.CERT_REQUIRED
+
+        monkeypatch.setattr(settings, "COPILOT_TLS_TRUST", "certifi")
+        ctx_certifi = _oidc_ssl_context()
+        assert isinstance(ctx_certifi, ssl.SSLContext)
+        assert ctx_certifi.verify_mode == ssl.CERT_REQUIRED
+
 
 class TestSessionLifecycleAndAdminHardening:
     def test_production_rejects_admin_password_and_excessive_admin_ttl(self):

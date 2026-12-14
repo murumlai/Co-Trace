@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import secrets
+import ssl
 import threading
 import time
 import uuid
@@ -31,9 +32,11 @@ from .auth import (
     ROLE_CURATOR,
     ROLE_ENGINEER,
     ROLE_MANAGER,
+    ROLE_PRIORITY,
     ROLE_VIEWER,
     SHARED_WORKSPACE_ID,
     SessionLifecycleStore,
+    VALID_ROLES,
     effective_session_ttl,
     get_session_store,
     resolve_authorized_products,
@@ -69,6 +72,46 @@ def _sanitize_return_to(raw: str | None) -> str:
     if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
         return "/"
     return candidate
+
+
+def _oidc_ssl_context() -> ssl.SSLContext:
+    """Build TLS context honoring enterprise OS store or certifi plus optional CA bundle."""
+    if settings.COPILOT_TLS_TRUST == "certifi":
+        import certifi  # noqa: PLC0415
+
+        context = ssl.create_default_context(cafile=certifi.where())
+    else:
+        # On Windows, stdlib default context loads the OS certificate store (enterprise roots).
+        context = ssl.create_default_context()
+    if settings.COPILOT_CA_BUNDLE:
+        context.load_verify_locations(cafile=settings.COPILOT_CA_BUNDLE)
+    return context
+
+
+def _build_oidc_http_client() -> httpx.Client:
+    return httpx.Client(
+        proxy=settings.COPILOT_PROXY or None,
+        verify=_oidc_ssl_context(),
+        trust_env=False,
+        follow_redirects=False,
+        timeout=15.0,
+    )
+
+
+def _extract_app_roles(raw_roles: Any) -> tuple[str, ...]:
+    """Extract canonical RBAC roles from Microsoft Entra ID ``roles`` (App Roles) claim."""
+    if not isinstance(raw_roles, list):
+        return ()
+    matched: set[str] = set()
+    for item in raw_roles:
+        token = str(item or "").strip().lower()
+        for prefix in ("cotrace.", "cotrace_", "cotrace-"):
+            if token.startswith(prefix):
+                token = token[len(prefix):]
+                break
+        if token in VALID_ROLES:
+            matched.add(token)
+    return tuple(role for role in ROLE_PRIORITY if role in matched)
 
 
 def _extract_login(raw_user: str) -> str:
@@ -375,12 +418,7 @@ class EntraOidcIdentityProvider:
             data = self._jwks_fetcher(jwks_url)
         else:
             try:
-                with httpx.Client(
-                    proxy=settings.COPILOT_PROXY or None,
-                    trust_env=False,
-                    follow_redirects=False,
-                    timeout=15.0,
-                ) as client:
+                with _build_oidc_http_client() as client:
                     resp = client.get(jwks_url, headers={"Accept": "application/json"})
                     if resp.status_code != 200:
                         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Failed to fetch OIDC JWKS")
@@ -399,12 +437,7 @@ class EntraOidcIdentityProvider:
         if self._token_exchanger is not None:
             return self._token_exchanger(token_url, form_data)
         try:
-            with httpx.Client(
-                proxy=settings.COPILOT_PROXY or None,
-                trust_env=False,
-                follow_redirects=False,
-                timeout=15.0,
-            ) as client:
+            with _build_oidc_http_client() as client:
                 resp = client.post(token_url, data=form_data, headers={"Accept": "application/json"})
                 if resp.status_code != 200:
                     raise HTTPException(status.HTTP_401_UNAUTHORIZED, "OIDC authorization code exchange failed")
@@ -506,11 +539,14 @@ class EntraOidcIdentityProvider:
         if not isinstance(raw_groups, list):
             raw_groups = []
         groups = tuple(str(g).strip() for g in raw_groups if str(g).strip())
-        roles = self._effective_mapper().map_groups(groups)
+        group_roles = set(self._effective_mapper().map_groups(groups))
+        app_roles = set(_extract_app_roles(claims.get("roles")))
+        combined_roles = group_roles | app_roles
+        roles = tuple(role for role in ROLE_PRIORITY if role in combined_roles)
         if not roles:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
-                "Authenticated user is not assigned to any authorized Co-Trace RBAC group",
+                "Authenticated user is not assigned to any authorized Co-Trace RBAC role or group",
             )
 
         raw_amr = claims.get("amr") or []
