@@ -22,11 +22,12 @@ from typing import Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import aggregator, comparison
-from .auth import AuthenticatedUser, get_auth, require_admin, require_user
+from .auth import AuthenticatedUser, get_auth, get_identity_provider, require_admin, require_user
+from .auth_providers import EntraOidcIdentityProvider
 from .config import settings
 from .dependencies import (
     get_analysis_cache,
@@ -132,7 +133,65 @@ os.makedirs(settings.WORK_DIR, exist_ok=True)
 @app.get("/api/auth/github")
 @app.get("/api/auth/github/callback")
 def github_login_unavailable() -> None:
-    raise HTTPException(410, "GitHub sign-in is no longer used. Open the shared workspace.")
+    raise HTTPException(410, "GitHub sign-in is no longer used. Use enterprise SSO.")
+
+
+@app.get("/api/auth/login")
+def oidc_login(
+    return_to: str = Query(default="/"),
+    provider: Any = Depends(get_identity_provider),
+) -> RedirectResponse:
+    if settings.AUTH_MODE != "entra_oidc" or not isinstance(provider, EntraOidcIdentityProvider):
+        raise HTTPException(404, "OIDC login is only enabled when AUTH_MODE=entra_oidc")
+    authorize_url, tx_token = provider.build_login_redirect(return_to=return_to)
+    redirect = RedirectResponse(url=authorize_url, status_code=302)
+    redirect.set_cookie(
+        settings.OIDC_TX_COOKIE_NAME,
+        tx_token,
+        max_age=300,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/api/auth",
+    )
+    return redirect
+
+
+@app.get("/api/auth/callback")
+def oidc_callback(
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    provider: Any = Depends(get_identity_provider),
+) -> RedirectResponse:
+    if settings.AUTH_MODE != "entra_oidc" or not isinstance(provider, EntraOidcIdentityProvider):
+        raise HTTPException(404, "OIDC callback is only enabled when AUTH_MODE=entra_oidc")
+    tx_cookie = request.cookies.get(settings.OIDC_TX_COOKIE_NAME)
+    user, session_token, return_to = provider.handle_callback(
+        code=code,
+        state=state,
+        tx_cookie=tx_cookie,
+    )
+    target = f"{settings.FRONTEND_URL.rstrip('/')}{return_to}" if return_to.startswith("/") else settings.FRONTEND_URL
+    redirect = RedirectResponse(url=target, status_code=302)
+    redirect.delete_cookie(
+        settings.OIDC_TX_COOKIE_NAME,
+        path="/api/auth",
+        secure=settings.COOKIE_SECURE,
+        httponly=True,
+        samesite="lax",
+    )
+    redirect.set_cookie(
+        settings.SESSION_COOKIE_NAME,
+        session_token,
+        max_age=settings.SESSION_TTL_S,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    log.info("User signed in via Entra OIDC: %s (roles=%s).", user.login, ",".join(user.roles))
+    return redirect
 
 
 @app.post("/api/logout")
@@ -181,10 +240,15 @@ def me(user: AuthenticatedUser = Depends(require_user)) -> dict:
     return {
         "username": user.login,
         "login": user.login,
+        "subject_id": user.subject_id,
         "github_id": user.github_id,
-        "workspace_id": user.github_id,
+        "workspace_id": user.subject_id,
+        "email": user.email,
         "is_admin": user.is_admin,
         "role": "admin" if user.is_admin else "user",
+        "primary_role": user.primary_role,
+        "roles": list(user.roles),
+        "auth_method": user.auth_method,
         "name": user.name,
         "avatar_url": user.avatar_url,
     }

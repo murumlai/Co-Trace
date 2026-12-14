@@ -159,6 +159,28 @@ class Settings:
     RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
     RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
 
+    # --- IIS Windows Integrated Auth (AUTH_MODE=iis_headers) ---
+    IIS_PROXY_SHARED_SECRET: str = os.getenv("IIS_PROXY_SHARED_SECRET", "").strip()
+    IIS_PROXY_SECRET_HEADER: str = os.getenv("IIS_PROXY_SECRET_HEADER", "X-CoTrace-Proxy-Secret").strip()
+    IIS_TRUSTED_PROXY_IPS: list[str] = _env_csv("IIS_TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    IIS_USER_HEADER: str = os.getenv("IIS_USER_HEADER", "X-Authenticated-User").strip()
+    IIS_GROUPS_HEADER: str = os.getenv("IIS_GROUPS_HEADER", "X-Authenticated-Groups").strip()
+    IIS_EMAIL_HEADER: str = os.getenv("IIS_EMAIL_HEADER", "X-Authenticated-Email").strip()
+    IIS_NAME_HEADER: str = os.getenv("IIS_NAME_HEADER", "X-Authenticated-Name").strip()
+
+    # --- Microsoft Entra ID OIDC (AUTH_MODE=entra_oidc) ---
+    ENTRA_TENANT_ID: str = os.getenv("ENTRA_TENANT_ID", "").strip()
+    ENTRA_CLIENT_ID: str = os.getenv("ENTRA_CLIENT_ID", "").strip()
+    ENTRA_CLIENT_SECRET: str = os.getenv("ENTRA_CLIENT_SECRET", "").strip()
+    ENTRA_REDIRECT_URI: str = os.getenv("ENTRA_REDIRECT_URI", "").strip()
+    ENTRA_ISSUER: str = os.getenv("ENTRA_ISSUER", "").strip()
+    ENTRA_AUTHORIZE_URL: str = os.getenv("ENTRA_AUTHORIZE_URL", "").strip()
+    ENTRA_TOKEN_URL: str = os.getenv("ENTRA_TOKEN_URL", "").strip()
+    ENTRA_JWKS_URL: str = os.getenv("ENTRA_JWKS_URL", "").strip()
+    ENTRA_SCOPES: str = os.getenv("ENTRA_SCOPES", "openid profile email").strip()
+    ENTRA_REQUIRE_MFA_FOR_PRIVILEGED: bool = _env_flag("ENTRA_REQUIRE_MFA_FOR_PRIVILEGED", True)
+    OIDC_TX_COOKIE_NAME: str = os.getenv("OIDC_TX_COOKIE_NAME", "cotrace_oidc_tx").strip()
+
     JWT_SECRET: str = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173")
     COOKIE_SECURE: bool = _env_flag("COOKIE_SECURE", False)
@@ -331,6 +353,35 @@ class Settings:
                 raise RuntimeError(
                     "COOKIE_SECURE must be enabled (1/true) when ENVIRONMENT='production'."
                 )
+            if auth_mode == "iis_headers":
+                if len(self.IIS_PROXY_SHARED_SECRET.encode("utf-8")) < 16:
+                    raise RuntimeError(
+                        "IIS_PROXY_SHARED_SECRET must be at least 16 bytes when AUTH_MODE='iis_headers' in production."
+                    )
+                if not self.IIS_TRUSTED_PROXY_IPS:
+                    raise RuntimeError(
+                        "IIS_TRUSTED_PROXY_IPS must list trusted loopback proxy IPs when AUTH_MODE='iis_headers'."
+                    )
+            if auth_mode == "entra_oidc":
+                if not self.ENTRA_CLIENT_ID or not self.ENTRA_REDIRECT_URI:
+                    raise RuntimeError(
+                        "ENTRA_CLIENT_ID and ENTRA_REDIRECT_URI are required when AUTH_MODE='entra_oidc' in production."
+                    )
+                if not self.ENTRA_REDIRECT_URI.lower().startswith("https://"):
+                    raise RuntimeError(
+                        "ENTRA_REDIRECT_URI must use https:// when ENVIRONMENT='production'."
+                    )
+                has_explicit_endpoints = all((
+                    self.ENTRA_ISSUER,
+                    self.ENTRA_AUTHORIZE_URL,
+                    self.ENTRA_TOKEN_URL,
+                    self.ENTRA_JWKS_URL,
+                ))
+                if not self.ENTRA_TENANT_ID and not has_explicit_endpoints:
+                    raise RuntimeError(
+                        "ENTRA_TENANT_ID (or explicit ENTRA_ISSUER/AUTHORIZE/TOKEN/JWKS URLs) "
+                        "is required when AUTH_MODE='entra_oidc' in production."
+                    )
 
     def validate_enterprise_only(self) -> None:
         """Fail fast unless the AI backend and security posture are permitted.

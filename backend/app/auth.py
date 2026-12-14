@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import jwt
-from fastapi import Cookie, Depends, HTTPException, status
-from jwt import InvalidTokenError
+from fastapi import Depends, HTTPException, Request, status
 
 from .config import settings
+from .contracts import IdentityProvider
 
 SHARED_WORKSPACE_ID = "shared-workspace"
 
@@ -220,46 +220,57 @@ class WorkspaceAuth:
 
 
 _auth = WorkspaceAuth()
+_provider_override: IdentityProvider | None = None
+_providers_by_mode: dict[str, IdentityProvider] = {}
 
 
 def get_auth() -> WorkspaceAuth:
     return _auth
 
 
-def require_user(session: str | None = Cookie(default=None, alias=settings.SESSION_COOKIE_NAME)) -> AuthenticatedUser:
-    if session and settings.ADMIN_PASSWORD and len(settings.JWT_SECRET.encode("utf-8")) >= 32:
-        try:
-            payload = jwt.decode(
-                session, settings.JWT_SECRET, algorithms=["HS256"],
-                options={"require": ["exp", "sub", "login", "amr", "is_admin"]},
-            )
-            if (
-                payload.get("amr") == "admin_shared"
-                and payload.get("sub") == SHARED_WORKSPACE_ID
-                and payload.get("login") == (settings.ADMIN_USERNAME or "admin")
-                and payload.get("is_admin") is True
-            ):
-                return AuthenticatedUser(
-                    login=settings.ADMIN_USERNAME or "admin",
-                    github_id=SHARED_WORKSPACE_ID,
-                    subject_id=SHARED_WORKSPACE_ID,
-                    is_admin=True,
-                    roles=(ROLE_ADMIN, ROLE_CURATOR, ROLE_MANAGER, ROLE_ENGINEER, ROLE_VIEWER),
-                    auth_method="admin_shared",
-                    session_id=payload.get("jti"),
-                    auth_time=payload.get("auth_time") or payload.get("iat"),
-                    name="Administrator",
-                )
-        except InvalidTokenError:
-            pass
-    return AuthenticatedUser(
-        login=SHARED_WORKSPACE_ID,
-        github_id=SHARED_WORKSPACE_ID,
-        subject_id=SHARED_WORKSPACE_ID,
-        roles=(ROLE_ENGINEER, ROLE_MANAGER, ROLE_VIEWER),
-        auth_method="dev_local",
-        name="Shared workspace",
+def set_identity_provider(provider: IdentityProvider | None) -> None:
+    """Override the active identity provider (useful for testing or custom composition)."""
+    global _provider_override
+    _provider_override = provider
+
+
+def get_identity_provider() -> IdentityProvider:
+    """Return the active ``IdentityProvider`` for ``settings.AUTH_MODE``."""
+    if _provider_override is not None:
+        return _provider_override
+    mode = (settings.AUTH_MODE or "dev_local").strip().lower()
+    cached = _providers_by_mode.get(mode)
+    if cached is not None:
+        return cached
+    from .auth_providers import (  # noqa: PLC0415
+        DevLocalIdentityProvider,
+        EntraOidcIdentityProvider,
+        IisHeaderIdentityProvider,
     )
+
+    if mode == "iis_headers":
+        provider: IdentityProvider = IisHeaderIdentityProvider()
+    elif mode == "entra_oidc":
+        provider = EntraOidcIdentityProvider()
+    elif mode == "dev_local":
+        provider = DevLocalIdentityProvider()
+    else:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"Unsupported AUTH_MODE: {mode!r}",
+        )
+    _providers_by_mode[mode] = provider
+    return provider
+
+
+def require_user(
+    request: Request,
+    provider: IdentityProvider = Depends(get_identity_provider),
+) -> AuthenticatedUser:
+    user = provider.authenticate(request)
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Authentication required")
+    return user
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., AuthenticatedUser]:
