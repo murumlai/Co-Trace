@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Co-Trace IIS Reverse-Proxy Configuration Template (AUTH_MODE=iis_headers)
+
+  Copy this file to web.config on your IIS host (never commit live web.config
+  with real secrets to git) and replace __REPLACE_WITH_IIS_PROXY_SHARED_SECRET__
+  with the same >=32-byte random secret set in IIS_PROXY_SHARED_SECRET.
+
+  Prerequisites on the IIS Server:
+    1. Windows Authentication enabled; Anonymous Authentication disabled.
+    2. IIS URL Rewrite 2.1 + Application Request Routing (ARR) 3.0 installed
+       with "Enable proxy" checked in ARR Server Proxy Settings.
+    3. Register the following Allowed Server Variables in IIS Manager
+       (URL Rewrite -> View Server Variables -> Add):
+         - HTTP_X_COTRACE_PROXY_SECRET
+         - HTTP_X_AUTHENTICATED_USER
+         - HTTP_X_AUTHENTICATED_GROUPS
+         - HTTP_X_AUTHENTICATED_EMAIL
+         - HTTP_X_AUTHENTICATED_NAME
+         - HTTP_X_AUTHENTICATED_PRODUCTS
+         - HTTP_X_FORWARDED_PROTO
+-->
+<configuration>
+  <system.webServer>
+    <security>
+      <!-- Allow large manufacturing log ZIP uploads (up to 2 GB). -->
+      <requestFiltering>
+        <requestLimits maxAllowedContentLength="2147483648" />
+      </requestFiltering>
+      <authentication>
+        <anonymousAuthentication enabled="false" />
+        <windowsAuthentication enabled="true" />
+      </authentication>
+    </security>
+
+    <httpProtocol>
+      <customHeaders>
+        <add name="Strict-Transport-Security" value="max-age=31536000; includeSubDomains" />
+        <add name="X-Content-Type-Options" value="nosniff" />
+        <add name="X-Frame-Options" value="DENY" />
+        <add name="Referrer-Policy" value="same-origin" />
+      </customHeaders>
+    </httpProtocol>
+
+    <rewrite>
+      <rules>
+        <!-- Enforce HTTPS at IIS before forwarding credentials/cookies. -->
+        <rule name="Redirect HTTP to HTTPS" stopProcessing="true">
+          <match url="(.*)" />
+          <conditions>
+            <add input="{HTTPS}" pattern="^OFF$" />
+          </conditions>
+          <action type="Redirect" url="https://{HTTP_HOST}/{R:1}" redirectType="Permanent" />
+        </rule>
+
+        <!-- Reverse-proxy all traffic to loopback-bound FastAPI (127.0.0.1:8000). -->
+        <rule name="Proxy to Co-Trace FastAPI" stopProcessing="true">
+          <match url="(.*)" />
+          <serverVariables>
+            <!-- Strip any client-spoofed identity headers and inject IIS-verified values. -->
+            <set name="HTTP_X_COTRACE_PROXY_SECRET" value="__REPLACE_WITH_IIS_PROXY_SHARED_SECRET__" replace="true" />
+            <set name="HTTP_X_AUTHENTICATED_USER" value="{LOGON_USER}" replace="true" />
+            <set name="HTTP_X_AUTHENTICATED_GROUPS" value="" replace="true" />
+            <set name="HTTP_X_AUTHENTICATED_EMAIL" value="" replace="true" />
+            <set name="HTTP_X_AUTHENTICATED_NAME" value="" replace="true" />
+            <set name="HTTP_X_AUTHENTICATED_PRODUCTS" value="" replace="true" />
+            <set name="HTTP_X_FORWARDED_PROTO" value="https" replace="true" />
+          </serverVariables>
+          <action type="Rewrite" url="http://127.0.0.1:8000/{R:1}" />
+        </rule>
+      </rules>
+    </rewrite>
+  </system.webServer>
+</configuration>
