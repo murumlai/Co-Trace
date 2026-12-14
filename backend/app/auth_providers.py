@@ -36,6 +36,7 @@ from .auth import (
     SessionLifecycleStore,
     effective_session_ttl,
     get_session_store,
+    resolve_authorized_products,
 )
 from .config import settings
 
@@ -230,6 +231,9 @@ class IisHeaderIdentityProvider:
         email = (request.headers.get(email_hdr) or "").strip() or (raw_user if "@" in raw_user else None)
         display_name = (request.headers.get(name_hdr) or "").strip() or login
         subject_id = f"iis:{raw_user.lower()}"
+        raw_products = (request.headers.get(settings.IIS_PRODUCTS_HEADER) or "").strip()
+        header_products = [p.strip() for p in _GROUP_SPLIT_RE.split(raw_products) if p.strip()]
+        authorized_products = resolve_authorized_products(groups, login, extra_products=header_products)
         now = int(time.time())
 
         return AuthenticatedUser(
@@ -243,6 +247,7 @@ class IisHeaderIdentityProvider:
             auth_method="iis_headers",
             session_id=None,
             auth_time=now,
+            authorized_products=authorized_products,
         )
 
 
@@ -531,6 +536,8 @@ class EntraOidcIdentityProvider:
         auth_time = int(raw_auth_time) if isinstance(raw_auth_time, (int, float)) else now
         session_id = uuid.uuid4().hex
 
+        authorized_products = resolve_authorized_products(groups, login)
+
         user = AuthenticatedUser(
             login=login,
             subject_id=subject_id,
@@ -542,6 +549,7 @@ class EntraOidcIdentityProvider:
             auth_method="entra_oidc",
             session_id=session_id,
             auth_time=auth_time,
+            authorized_products=authorized_products,
         )
         session_token = self.issue_session_token(user)
         return user, session_token, _sanitize_return_to(tx.get("return_to"))
@@ -558,6 +566,7 @@ class EntraOidcIdentityProvider:
             "name": user.name,
             "roles": list(user.roles),
             "groups": list(user.groups),
+            "products": list(user.authorized_products),
             "is_admin": user.is_admin,
             "amr": "entra_oidc",
             "jti": jti,
@@ -596,6 +605,14 @@ class EntraOidcIdentityProvider:
         if not self._store().touch_and_validate(jti, roles=roles, exp=payload.get("exp")):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session has been revoked or timed out")
 
+        raw_products = payload.get("products")
+        token_products = tuple(str(p) for p in raw_products) if isinstance(raw_products, list) else ()
+        authorized_products = resolve_authorized_products(
+            groups,
+            str(payload["login"]),
+            extra_products=token_products,
+        )
+
         return AuthenticatedUser(
             login=str(payload["login"]),
             subject_id=str(payload["sub"]),
@@ -607,4 +624,5 @@ class EntraOidcIdentityProvider:
             auth_method="entra_oidc",
             session_id=jti,
             auth_time=payload.get("auth_time") or payload.get("iat"),
+            authorized_products=authorized_products,
         )

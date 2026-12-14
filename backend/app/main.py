@@ -29,15 +29,20 @@ from . import aggregator, comparison
 from .auth import (
     AuthenticatedUser,
     ROLE_ADMIN,
+    ROLE_CURATOR,
+    ROLE_ENGINEER,
+    ROLE_MANAGER,
+    ROLE_VIEWER,
     effective_session_ttl,
     get_auth,
     get_identity_provider,
     get_session_store,
-    require_admin,
     require_recent_auth,
+    require_roles,
     require_user,
 )
 from .auth_providers import EntraOidcIdentityProvider
+from .job_registry import job_product_codes
 from .rate_limit import SlidingWindowRateLimiter
 from .config import settings
 from .dependencies import (
@@ -330,9 +335,46 @@ def me(user: AuthenticatedUser = Depends(require_user)) -> dict:
 
 def _get_owned_job(job_id: str, user: AuthenticatedUser, reg: Any) -> Any:
     job = reg.get(job_id)
-    if job is None or job.owner_id != user.github_id:
+    if job is None or job.owner_id != user.subject_id:
         raise HTTPException(404, "Job not found")
     return job
+
+
+def _get_readable_job(job_id: str, user: AuthenticatedUser, reg: Any) -> tuple[Any, list[Any], bool]:
+    """Return ``(job, visible_records, is_cross_user_scoped)`` enforcing strict isolation.
+
+    Owners see their full job. Managers with configured ``authorized_products``
+    may read cross-user jobs strictly filtered to their authorized product codes.
+    """
+    job = reg.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.owner_id == user.subject_id:
+        return job, job.records, False
+    if user.has_role(ROLE_MANAGER) and user.authorized_products:
+        allowed = set(user.authorized_products)
+        if job_product_codes(job).intersection(allowed):
+            scoped_records = [
+                rec for rec in job.records
+                if (rec.product_code or "").strip().upper() in allowed
+            ]
+            return job, scoped_records, True
+    raise HTTPException(404, "Job not found")
+
+
+def _delete_cache_key(cache: Any, key: str, user: AuthenticatedUser) -> bool:
+    if user.is_admin:
+        return bool(cache.delete_entry(key, actor_id=user.subject_id, actor_is_admin=True))
+    if user.has_role(ROLE_CURATOR):
+        return bool(
+            cache.delete_entry(
+                key,
+                actor_id=user.subject_id,
+                actor_is_admin=False,
+                actor_is_curator=True,
+            )
+        )
+    return bool(cache.delete_entry(key, actor_id=user.subject_id, actor_is_admin=False))
 
 
 # --------------------------------------------------------------------------
@@ -353,7 +395,7 @@ async def upload(
     files: list[UploadFile] = File(...),
     paths: list[str] = Form(default=[]),
     force_refresh: bool = Form(default=False),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     orch: Any = Depends(get_orchestrator),
 ) -> dict:
@@ -379,9 +421,9 @@ async def upload(
     job = reg.create(
         job_id,
         workdir,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
-        owner_role="admin" if user.is_admin else "user",
+        owner_role=user.primary_role,
         force_refresh=force_refresh,
         batch=BatchMetadata(
             display_name=_batch_display_name(paths, files, job_id),
@@ -406,9 +448,12 @@ def _batch_display_name(paths: list[str], files: list[UploadFile], job_id: str) 
 
 
 @app.get("/api/jobs/{job_id}/status")
-def job_status(job_id: str, user: AuthenticatedUser = Depends(require_user),
-               reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
+def job_status(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    job, _records, _scoped = _get_readable_job(job_id, user, reg)
     return job.to_status().model_dump()
 
 
@@ -434,14 +479,23 @@ def _decode_job_cursor(cursor: str | None) -> tuple[float, str] | None:
 def list_jobs(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> JobListResponse:
-    jobs, has_more = reg.list_owned(
-        user.github_id,
-        limit=limit,
-        before=_decode_job_cursor(cursor),
-    )
+    before = _decode_job_cursor(cursor)
+    if user.has_role(ROLE_MANAGER) and user.authorized_products and hasattr(reg, "list_accessible"):
+        jobs, has_more = reg.list_accessible(
+            user.subject_id,
+            allowed_products=user.authorized_products,
+            limit=limit,
+            before=before,
+        )
+    else:
+        jobs, has_more = reg.list_owned(
+            user.subject_id,
+            limit=limit,
+            before=before,
+        )
     items = [
         JobSummary(
             job_id=job.job_id,
@@ -462,8 +516,11 @@ def list_jobs(
 
 
 @app.post("/api/jobs/{job_id}/stop")
-def stop_job(job_id: str, user: AuthenticatedUser = Depends(require_user),
-             reg: Any = Depends(get_registry)) -> dict:
+def stop_job(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
     _get_owned_job(job_id, user, reg)
     job = reg.request_cancel(job_id)
     if job is None:
@@ -476,32 +533,42 @@ def stop_job(job_id: str, user: AuthenticatedUser = Depends(require_user),
 # Engineer view
 # --------------------------------------------------------------------------
 @app.get("/api/jobs/{job_id}/units")
-def units(job_id: str, user: AuthenticatedUser = Depends(require_user),
-          reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    groups = group_units_by_serial(job.records)
+def units(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    _job, records, _scoped = _get_readable_job(job_id, user, reg)
+    groups = group_units_by_serial(records)
     classification_counts = {"first_pass": 0, "retry_pass": 0, "fail": 0, "unknown": 0}
     for g in groups:
         classification_counts[g.classification] += 1
     return {
         "units": [g.model_dump() for g in groups],
-        "run_count": len(job.records),
+        "run_count": len(records),
         "unique_serial_count": len(groups),
         "classification_counts": classification_counts,
     }
 
 
 @app.get("/api/jobs/{job_id}/clusters")
-def clusters(job_id: str, user: AuthenticatedUser = Depends(require_user),
-             reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    return {"clusters": aggregator.compute_failure_clusters(job.records)}
+def clusters(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    _job, records, _scoped = _get_readable_job(job_id, user, reg)
+    return {"clusters": aggregator.compute_failure_clusters(records)}
 
 
 @app.get("/api/jobs/{job_id}/debug-packet", response_class=PlainTextResponse)
-def debug_packet(job_id: str, unit_id: str | None = None, signature: str | None = None,
-                 user: AuthenticatedUser = Depends(require_user),
-                 reg: Any = Depends(get_registry)) -> PlainTextResponse:
+def debug_packet(
+    job_id: str,
+    unit_id: str | None = None,
+    signature: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> PlainTextResponse:
     job = _get_owned_job(job_id, user, reg)
     try:
         content = build_debug_packet(job.records, unit_id=unit_id, signature=signature)
@@ -517,19 +584,25 @@ def debug_packet(job_id: str, unit_id: str | None = None, signature: str | None 
 
 
 @app.get("/api/jobs/{job_id}/feedback")
-def list_feedback(job_id: str, user: AuthenticatedUser = Depends(require_user),
-                  reg: Any = Depends(get_registry),
-                  store: Any = Depends(get_feedback_store)) -> dict:
+def list_feedback(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    store: Any = Depends(get_feedback_store),
+) -> dict:
     _get_owned_job(job_id, user, reg)
-    entries = store.list_for_job(job_id, user.github_id)
+    entries = store.list_for_job(job_id, user.subject_id)
     return {"entries": [entry.model_dump() for entry in entries]}
 
 
 @app.post("/api/jobs/{job_id}/feedback")
-def create_feedback(req: FeedbackCreateRequest, job_id: str,
-                    user: AuthenticatedUser = Depends(require_user),
-                    reg: Any = Depends(get_registry),
-                    store: Any = Depends(get_feedback_store)) -> dict:
+def create_feedback(
+    req: FeedbackCreateRequest,
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    store: Any = Depends(get_feedback_store),
+) -> dict:
     job = _get_owned_job(job_id, user, reg)
     record = next((item for item in job.records if item.unit_id == req.unit_id), None)
     if record is None or record.result != "FAIL":
@@ -537,7 +610,7 @@ def create_feedback(req: FeedbackCreateRequest, job_id: str,
     entry = FeedbackEntry(
         feedback_id=uuid.uuid4().hex,
         job_id=job_id,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
         unit_id=record.unit_id,
         signature=record.signature,
@@ -560,13 +633,13 @@ def create_feedback(req: FeedbackCreateRequest, job_id: str,
 @app.get("/api/jobs/{job_id}/actions")
 def list_investigation_actions(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
     _get_owned_job(job_id, user, reg)
     try:
-        entries = store.list_for_job(job_id, user.github_id)
+        entries = store.list_for_job(job_id, user.subject_id)
     except ActionStoreUnavailable as exc:
         raise _action_store_unavailable() from exc
     return {"entries": [entry.model_dump() for entry in entries]}
@@ -576,7 +649,7 @@ def list_investigation_actions(
 def create_investigation_action(
     request: InvestigationActionCreateRequest,
     job_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
@@ -600,7 +673,7 @@ def create_investigation_action(
     representative = matching[0]
     event = InvestigationActionEvent(
         version=1,
-        actor_id=user.github_id,
+        actor_id=user.subject_id,
         actor_login=user.login,
         changed_at=now,
         status=request.status,
@@ -610,7 +683,7 @@ def create_investigation_action(
     entry = InvestigationActionEntry(
         action_id=uuid.uuid4().hex,
         job_id=job_id,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
         unit_id=request.unit_id,
         signature=request.signature,
@@ -635,7 +708,7 @@ def update_investigation_action(
     request: InvestigationActionUpdateRequest,
     job_id: str,
     action_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
@@ -649,9 +722,9 @@ def update_investigation_action(
         updated = store.update(
             action_id,
             job_id,
-            user.github_id,
+            user.subject_id,
             request.expected_version,
-            actor_id=user.github_id,
+            actor_id=user.subject_id,
             actor_login=user.login,
             assignee=assignee,
             next_action=next_action,
@@ -675,9 +748,13 @@ def _action_store_unavailable() -> HTTPException:
 
 
 @app.post("/api/jobs/{job_id}/units/{unit_id}/reanalyze")
-def reanalyze(job_id: str, unit_id: str, user: AuthenticatedUser = Depends(require_user),
-              reg: Any = Depends(get_registry),
-              analyzer_svc: Any = Depends(get_analyzer_service)) -> dict:
+def reanalyze(
+    job_id: str,
+    unit_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    analyzer_svc: Any = Depends(get_analyzer_service),
+) -> dict:
     job = _get_owned_job(job_id, user, reg)
     rec = analyzer_svc.reanalyze_unit(job, unit_id)
     if rec is None:
@@ -686,9 +763,12 @@ def reanalyze(job_id: str, unit_id: str, user: AuthenticatedUser = Depends(requi
 
 
 @app.delete("/api/jobs/{job_id}/cache")
-def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),
-                    reg: Any = Depends(get_registry),
-                    cache: Any = Depends(get_analysis_cache)) -> dict:
+def clear_job_cache(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
     """Delete only the analysis cache entries used by this job's records.
 
     Cross-upload cache entries not referenced by the currently loaded job are
@@ -698,7 +778,7 @@ def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_recen
     keys = {rec.analysis_cache_key for rec in job.records if rec.analysis_cache_key}
     deleted = 0
     for key in keys:
-        if cache.delete_entry(key, actor_id=user.github_id, actor_is_admin=user.is_admin):
+        if _delete_cache_key(cache, key, user):
             deleted += 1
         rec_matches = [rec for rec in job.records if rec.analysis_cache_key == key]
         for rec in rec_matches:
@@ -719,14 +799,17 @@ def manager(
     station: list[str] = Query(default=[]),
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
-    job = _get_owned_job(job_id, user, reg)
+    job, records, is_cross_user = _get_readable_job(job_id, user, reg)
+    requested_products = set(product)
+    if is_cross_user and not requested_products:
+        requested_products = set(user.authorized_products)
     try:
         view = aggregator.build_manager_view(
-            job.records,
-            product_codes=set(product),
+            records,
+            product_codes=requested_products,
             lot_ids=set(lot),
             station_keys=set(station),
             start_time=start_time,
@@ -748,15 +831,30 @@ def manager_comparison(
     end_time: str | None = Query(default=None),
     target_metric: str | None = Query(default=None),
     target_percent: float | None = Query(default=None, ge=0, le=100),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_MANAGER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    candidates, next_cursor = reg.list_owned(user.github_id, limit=10000)
+    job, _records, is_cross_user = _get_readable_job(job_id, user, reg)
+    allow_cross_owner = bool(user.has_role(ROLE_MANAGER) and user.authorized_products)
+    if allow_cross_owner and hasattr(reg, "list_accessible"):
+        candidates, next_cursor = reg.list_accessible(
+            user.subject_id,
+            allowed_products=user.authorized_products,
+            limit=10000,
+        )
+    else:
+        candidates, next_cursor = reg.list_owned(user.subject_id, limit=10000)
+    requested_products = set(product)
+    if is_cross_user:
+        allowed = set(user.authorized_products)
+        if not requested_products:
+            requested_products = allowed
+        elif not {p.strip().upper() for p in requested_products}.issubset(allowed):
+            requested_products = {p for p in requested_products if p.strip().upper() in allowed} or {"__UNAUTHORIZED__"}
     return comparison.compare_jobs(
         job,
         candidates,
-        product_codes=set(product),
+        product_codes=requested_products,
         lot_ids=set(lot),
         station_keys=set(station),
         start_time=start_time,
@@ -764,27 +862,36 @@ def manager_comparison(
         target_metric=target_metric,
         target_percent=target_percent,
         history_complete=next_cursor is None,
+        allow_cross_owner=allow_cross_owner,
     )
 
 
 @app.post("/api/logs/frontend")
-async def frontend_log(body: FrontendLogRequest) -> dict:
+async def frontend_log(
+    body: FrontendLogRequest,
+    user: AuthenticatedUser = Depends(require_user),  # noqa: ARG001
+) -> dict:
     write_frontend_log(body.level, body.message, body.context)
     return {"ok": True}
 
 
 @app.get("/api/cache/analysis")
-def list_analysis_cache(user: AuthenticatedUser = Depends(require_user),
-                        cache: Any = Depends(get_analysis_cache)) -> dict:
+def list_analysis_cache(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
     return {"entries": cache.list_entries(actor_is_admin=user.is_admin)}
 
 
 @app.delete("/api/cache/analysis/{cache_key}")
-def clear_analysis_cache(cache_key: str, user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),
-                         cache: Any = Depends(get_analysis_cache)) -> dict:
+def clear_analysis_cache(
+    cache_key: str,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
     return {
         "cache_key": cache_key,
-        "deleted": cache.delete_entry(cache_key, actor_id=user.github_id, actor_is_admin=user.is_admin),
+        "deleted": _delete_cache_key(cache, cache_key, user),
     }
 
 
@@ -846,15 +953,19 @@ def _uploaded_document_state(filename: str, store: Any) -> dict:
 
 
 @app.get("/api/knowledge")
-def knowledge_status(user: str = Depends(require_user),  # noqa: ARG001
-                     store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_status(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     return _knowledge_status(store)
 
 
 @app.get("/api/knowledge/upload/check")
-def knowledge_upload_check(filename: str,
-                           user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                           store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_upload_check(
+    filename: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in _ALLOWED_DOC_EXTS:
         raise HTTPException(400, f"Unsupported document type: {ext or 'unknown'} (PDF/DOCX/XLSX only)")
@@ -862,8 +973,10 @@ def knowledge_upload_check(filename: str,
 
 
 @app.get("/api/knowledge/scan")
-def knowledge_scan(user: str = Depends(require_user),  # noqa: ARG001
-                   store: Any = Depends(get_knowledge_store)) -> dict:  # noqa: ARG001
+def knowledge_scan(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),  # noqa: ARG001
+) -> dict:
     docs = parsing.scan_source_documents()
     return {
         "documents": [
@@ -882,9 +995,11 @@ def knowledge_scan(user: str = Depends(require_user),  # noqa: ARG001
 
 
 @app.get("/api/knowledge/sections")
-def knowledge_sections(product: str | None = None,
-                       user: str = Depends(require_user),  # noqa: ARG001
-                       store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_sections(
+    product: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     sections = store.iter_sections()
     if product:
         sections = [s for s in sections if (s.product_code or "UNKNOWN") == product]
@@ -892,9 +1007,11 @@ def knowledge_sections(product: str | None = None,
 
 
 @app.get("/api/knowledge/sections/{section_id}")
-def knowledge_section(section_id: str,
-                      user: str = Depends(require_user),  # noqa: ARG001
-                      store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_section(
+    section_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     for section in store.iter_sections():
         if section.section_id == section_id:
             return section.model_dump()
@@ -902,9 +1019,12 @@ def knowledge_section(section_id: str,
 
 
 @app.get("/api/knowledge/playbooks")
-def list_playbooks(product: str | None = None, status: str | None = None,
-                   user: AuthenticatedUser = Depends(require_user),  # noqa: ARG001
-                   store: Any = Depends(get_playbook_store)) -> dict:
+def list_playbooks(
+    product: str | None = None,
+    status: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     return {"entries": [
         entry.model_dump()
         for entry in store.list_entries(product_code=product, review_status=status)
@@ -912,17 +1032,22 @@ def list_playbooks(product: str | None = None, status: str | None = None,
 
 
 @app.post("/api/knowledge/playbooks")
-def create_playbook(req: PlaybookCreateRequest,
-                    user: AuthenticatedUser = Depends(require_admin),
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def create_playbook(
+    req: PlaybookCreateRequest,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.create(uuid.uuid4().hex, req, owner=user.login)
     return entry.model_dump()
 
 
 @app.patch("/api/knowledge/playbooks/{playbook_id}")
-def update_playbook(playbook_id: str, req: PlaybookUpdateRequest,
-                    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def update_playbook(
+    playbook_id: str,
+    req: PlaybookUpdateRequest,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.update(playbook_id, req)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
@@ -930,9 +1055,11 @@ def update_playbook(playbook_id: str, req: PlaybookUpdateRequest,
 
 
 @app.delete("/api/knowledge/playbooks/{playbook_id}")
-def retire_playbook(playbook_id: str,
-                    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def retire_playbook(
+    playbook_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.retire(playbook_id)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
@@ -940,9 +1067,12 @@ def retire_playbook(playbook_id: str,
 
 
 @app.get("/api/knowledge/acronyms")
-def list_acronyms(product: str | None = None, status: str | None = None,
-                  user: str = Depends(require_user),  # noqa: ARG001
-                  store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def list_acronyms(
+    product: str | None = None,
+    status: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     entries = store.list_entries(product_code=product, status=status)
     return {
         "enabled": settings.PRODUCT_ACRONYM_GLOSSARY_ENABLED,
@@ -952,9 +1082,11 @@ def list_acronyms(product: str | None = None, status: str | None = None,
 
 
 @app.post("/api/knowledge/acronyms")
-def upsert_acronym(req: AcronymUpsertRequest,
-                   user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                   store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def upsert_acronym(
+    req: AcronymUpsertRequest,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     acronym = (req.acronym or "").strip()
     if not acronym:
         raise HTTPException(400, "acronym is required")
@@ -973,9 +1105,12 @@ def upsert_acronym(req: AcronymUpsertRequest,
 
 
 @app.delete("/api/knowledge/acronyms")
-def delete_acronym(acronym: str, product: str | None = None,
-                   user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                   store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def delete_acronym(
+    acronym: str,
+    product: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     if not store.delete_entry(acronym, product):
         raise HTTPException(404, "Acronym not found")
     log.info("Deleted acronym glossary entry %s (%s).", acronym.upper(), product or "global")
@@ -987,7 +1122,7 @@ async def knowledge_upload(
     background: BackgroundTasks,
     file: UploadFile = File(...),
     duplicate_policy: str = Form("error"),
-    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
     ingestion: Any = Depends(get_knowledge_ingestion),
     retriever: Any = Depends(get_knowledge_retriever),
     store: Any = Depends(get_knowledge_store),
@@ -1050,7 +1185,10 @@ async def knowledge_upload(
 
 
 @app.get("/api/knowledge/jobs/{job_id}")
-def knowledge_job(job_id: str, user: str = Depends(require_user)) -> dict:  # noqa: ARG001
+def knowledge_job(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+) -> dict:
     job = _knowledge_job_snapshot(job_id)
     if job is None:
         raise HTTPException(404, "Knowledge job not found")
@@ -1058,17 +1196,21 @@ def knowledge_job(job_id: str, user: str = Depends(require_user)) -> dict:  # no
 
 
 @app.post("/api/knowledge/rebuild")
-def knowledge_rebuild(user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                      ingestion: Any = Depends(get_knowledge_ingestion),
-                      retriever: Any = Depends(get_knowledge_retriever)) -> dict:
+def knowledge_rebuild(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    ingestion: Any = Depends(get_knowledge_ingestion),
+    retriever: Any = Depends(get_knowledge_retriever),
+) -> dict:
     return {"manifest": _rebuild_knowledge(ingestion, retriever)}
 
 
 @app.delete("/api/knowledge/documents/{doc_id}")
-def knowledge_delete_document(doc_id: str,
-                              user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                              ingestion: Any = Depends(get_knowledge_ingestion),
-                              retriever: Any = Depends(get_knowledge_retriever)) -> dict:
+def knowledge_delete_document(
+    doc_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    ingestion: Any = Depends(get_knowledge_ingestion),
+    retriever: Any = Depends(get_knowledge_retriever),
+) -> dict:
     search_dirs = [*settings.PRODUCT_KNOWLEDGE_SOURCE_DIRS, settings.PRODUCT_KNOWLEDGE_DOCS_DIR]
     allowed_roots = [
         os.path.normcase(os.path.abspath(root))
@@ -1213,8 +1355,13 @@ def _run_uploaded_document_knowledge_job(
     )
 
 
+@app.get("/api/health/live")
+def health_live() -> dict:
+    return {"status": "ok"}
+
+
 @app.get("/api/health")
-def health() -> dict:
+def health(user: AuthenticatedUser = Depends(require_user)) -> dict:  # noqa: ARG001
     from . import copilot_client  # noqa: PLC0415
 
     return {

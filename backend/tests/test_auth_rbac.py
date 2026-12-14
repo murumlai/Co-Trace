@@ -672,3 +672,212 @@ class TestSessionLifecycleAndAdminHardening:
             assert "retry-after" in limited.headers
         finally:
             get_rate_limiter().reset()
+
+
+class TestCrossUserIsolationAndRoleMatrix:
+    """Commit 1.4: per-user ownership, Manager product scoping, and 5-role route matrix."""
+
+    def test_cross_user_isolation_and_manager_product_scope(self, tmp_path):
+        from app.dependencies import get_registry
+        from app.job_registry import JobRegistry
+        from app.main import app as fastapi_app, get_rate_limiter
+        from app.models import BatchMetadata, UnitRecord
+
+        get_rate_limiter().reset()
+        reg = JobRegistry()
+        job_a_dir = tmp_path / "job-a"
+        job_a_dir.mkdir()
+        job_a = reg.create(
+            "job-user-a",
+            str(job_a_dir),
+            owner_id="sub-alice",
+            owner_login="alice",
+            owner_role=ROLE_ENGINEER,
+            batch=BatchMetadata(display_name="Alice Batch", product_codes=["PROD_A", "PROD_SECRET"]),
+        )
+        job_a.status = "done"
+        job_a.records = [
+            UnitRecord(unit_id="u1", serial_number="SN1", result="FAIL", product_code="PROD_A", error_code="E1", signature="sig1"),
+            UnitRecord(unit_id="u2", serial_number="SN2", result="FAIL", product_code="PROD_SECRET", error_code="E2", signature="sig2"),
+        ]
+
+        alice = AuthenticatedUser(login="alice", subject_id="sub-alice", roles=(ROLE_ENGINEER,), auth_method="iis_headers", auth_time=int(time.time()))
+        bob = AuthenticatedUser(login="bob", subject_id="sub-bob", roles=(ROLE_ENGINEER,), auth_method="iis_headers", auth_time=int(time.time()))
+        mgr_scoped = AuthenticatedUser(
+            login="mgr1",
+            subject_id="sub-mgr1",
+            roles=(ROLE_MANAGER,),
+            auth_method="iis_headers",
+            auth_time=int(time.time()),
+            authorized_products=("PROD_A",),
+        )
+        mgr_unscoped = AuthenticatedUser(
+            login="mgr2",
+            subject_id="sub-mgr2",
+            roles=(ROLE_MANAGER,),
+            auth_method="iis_headers",
+            auth_time=int(time.time()),
+            authorized_products=("PROD_OTHER",),
+        )
+
+        fastapi_app.dependency_overrides[get_registry] = lambda: reg
+        client = TestClient(fastapi_app)
+        try:
+            # Alice sees her own job
+            fastapi_app.dependency_overrides[require_user] = lambda: alice
+            assert [j["job_id"] for j in client.get("/api/jobs").json()["items"]] == ["job-user-a"]
+            assert client.get("/api/jobs/job-user-a/status").status_code == 200
+            assert client.get("/api/jobs/job-user-a/units").json()["run_count"] == 2
+
+            # Bob cannot see or mutate Alice's job anywhere
+            fastapi_app.dependency_overrides[require_user] = lambda: bob
+            assert client.get("/api/jobs").json()["items"] == []
+            for method, path in (
+                ("GET", "/api/jobs/job-user-a/status"),
+                ("GET", "/api/jobs/job-user-a/units"),
+                ("GET", "/api/jobs/job-user-a/clusters"),
+                ("GET", "/api/jobs/job-user-a/debug-packet?unit_id=u1"),
+                ("POST", "/api/jobs/job-user-a/stop"),
+                ("POST", "/api/jobs/job-user-a/units/u1/reanalyze"),
+                ("GET", "/api/jobs/job-user-a/manager"),
+                ("GET", "/api/jobs/job-user-a/feedback"),
+                ("GET", "/api/jobs/job-user-a/actions"),
+            ):
+                assert client.request(method, path).status_code == 404, f"Bob unexpectedly accessed {method} {path}"
+
+            # Unscoped Manager cannot see Alice's job
+            fastapi_app.dependency_overrides[require_user] = lambda: mgr_unscoped
+            assert client.get("/api/jobs").json()["items"] == []
+            assert client.get("/api/jobs/job-user-a/manager").status_code == 404
+
+            # Scoped Manager sees ONLY PROD_A records, never PROD_SECRET
+            fastapi_app.dependency_overrides[require_user] = lambda: mgr_scoped
+            assert [j["job_id"] for j in client.get("/api/jobs").json()["items"]] == ["job-user-a"]
+            units_resp = client.get("/api/jobs/job-user-a/units")
+            assert units_resp.status_code == 200
+            assert units_resp.json()["run_count"] == 1
+            mgr_resp = client.get("/api/jobs/job-user-a/manager")
+            assert mgr_resp.status_code == 200
+            assert mgr_resp.json()["scope"]["attempt_ids"] == ["u1"]
+            # Even explicit query for PROD_SECRET is stripped by manager scope
+            mgr_secret = client.get("/api/jobs/job-user-a/manager?product=PROD_SECRET")
+            assert mgr_secret.status_code == 200
+            assert mgr_secret.json()["scope"]["attempt_ids"] == []
+            # Manager cannot export debug-packet or stop Alice's job
+            assert client.get("/api/jobs/job-user-a/debug-packet?unit_id=u1").status_code == 403
+            assert client.post("/api/jobs/job-user-a/stop").status_code == 403
+        finally:
+            fastapi_app.dependency_overrides.pop(require_user, None)
+            fastapi_app.dependency_overrides.pop(get_registry, None)
+
+    def test_five_role_authorization_matrix(self, tmp_path):
+        from app.dependencies import get_analysis_cache, get_knowledge_store, get_playbook_store, get_registry
+        from app.job_registry import JobRegistry
+        from app.main import app as fastapi_app, get_rate_limiter
+        from app.models import UnitRecord
+
+        get_rate_limiter().reset()
+        reg = JobRegistry()
+        now = int(time.time())
+
+        def make_user(role: str) -> AuthenticatedUser:
+            sub = f"sub-{role}"
+            jdir = tmp_path / f"job-{role}"
+            jdir.mkdir()
+            job = reg.create(f"job-{role}", str(jdir), owner_id=sub, owner_login=role, owner_role=role)
+            job.records = [UnitRecord(unit_id="u1", serial_number="SN1", result="FAIL", product_code="P1", error_code="E1", signature="0123456789abcdef")]
+            return AuthenticatedUser(login=role, subject_id=sub, roles=(role,), auth_method="entra_oidc", auth_time=now)
+
+        users = {r: make_user(r) for r in (ROLE_VIEWER, ROLE_ENGINEER, ROLE_MANAGER, ROLE_CURATOR, ROLE_ADMIN)}
+        playbook_body = {
+            "product_code": "P1",
+            "log_signature": "0123456789abcdef",
+            "root_cause": "Fixture pin bent",
+            "corrective_action": "Replace socket pin",
+        }
+
+        class StubPlaybookStore:
+            def list_entries(self, **_kw):
+                return []
+
+            def create(self, pid, req, owner):
+                class _E:
+                    def model_dump(self):
+                        return {"playbook_id": pid, "owner": owner, "product_code": req.product_code}
+                return _E()
+
+        class StubCache:
+            def list_entries(self, **_kw):
+                return []
+
+            def delete_entry(self, key, **_kw):
+                return True
+
+        class StubKnowledgeStore:
+            def load_manifest(self):
+                return None
+
+            def iter_sections(self):
+                return []
+
+            def delete_pack(self):
+                return None
+
+        fastapi_app.dependency_overrides[get_registry] = lambda: reg
+        fastapi_app.dependency_overrides[get_playbook_store] = lambda: StubPlaybookStore()
+        fastapi_app.dependency_overrides[get_analysis_cache] = lambda: StubCache()
+        fastapi_app.dependency_overrides[get_knowledge_store] = lambda: StubKnowledgeStore()
+        client = TestClient(fastapi_app)
+        try:
+            # Viewer: read-only jobs & knowledge; NO upload, NO debug-packet, NO stop, NO mutations
+            fastapi_app.dependency_overrides[require_user] = lambda: users[ROLE_VIEWER]
+            assert client.get("/api/jobs/job-viewer/status").status_code == 200
+            assert client.get("/api/jobs/job-viewer/units").status_code == 200
+            assert client.get("/api/knowledge").status_code == 200
+            assert client.get("/api/jobs/job-viewer/debug-packet?unit_id=u1").status_code == 403
+            assert client.post("/api/upload").status_code == 403
+            assert client.post("/api/jobs/job-viewer/stop").status_code == 403
+            assert client.post("/api/jobs/job-viewer/feedback", json={"unit_id": "u1", "action": "confirm"}).status_code == 403
+            assert client.post("/api/knowledge/playbooks", json=playbook_body).status_code == 403
+            assert client.delete("/api/knowledge").status_code == 403
+
+            # Engineer: debug-packet & stop allowed; playbook/knowledge curation & pack delete denied
+            fastapi_app.dependency_overrides[require_user] = lambda: users[ROLE_ENGINEER]
+            assert client.get("/api/jobs/job-engineer/debug-packet?unit_id=u1").status_code == 200
+            assert client.post("/api/jobs/job-engineer/stop").status_code == 200
+            assert client.get("/api/cache/analysis").status_code == 200
+            assert client.delete("/api/cache/analysis/k1").status_code == 403
+            assert client.post("/api/knowledge/playbooks", json=playbook_body).status_code == 403
+            assert client.delete("/api/knowledge").status_code == 403
+
+            # Curator: playbook curation & cache purge allowed; full knowledge pack delete denied (admin-only)
+            fastapi_app.dependency_overrides[require_user] = lambda: users[ROLE_CURATOR]
+            assert client.post("/api/knowledge/playbooks", json=playbook_body).status_code == 200
+            assert client.delete("/api/cache/analysis/k1").status_code == 200
+            assert client.delete("/api/knowledge").status_code == 403
+
+            # Admin: full knowledge pack delete allowed with fresh auth
+            fastapi_app.dependency_overrides[require_user] = lambda: users[ROLE_ADMIN]
+            assert client.delete("/api/knowledge").status_code == 200
+        finally:
+            for dep in (require_user, get_registry, get_playbook_store, get_analysis_cache, get_knowledge_store):
+                fastapi_app.dependency_overrides.pop(dep, None)
+
+    def test_health_and_frontend_logs_require_auth_while_health_live_is_public(self, monkeypatch):
+        from app.config import settings
+        from app.main import app as fastapi_app, get_rate_limiter
+
+        get_rate_limiter().reset()
+        monkeypatch.setattr(settings, "AUTH_MODE", "entra_oidc")
+        provider = EntraOidcIdentityProvider()
+        fastapi_app.dependency_overrides[get_identity_provider] = lambda: provider
+        client = TestClient(fastapi_app)
+        try:
+            live = client.get("/api/health/live")
+            assert live.status_code == 200
+            assert live.json() == {"status": "ok"}
+
+            assert client.get("/api/health").status_code == 401
+            assert client.post("/api/logs/frontend", json={"level": "info", "message": "hi"}).status_code == 401
+        finally:
+            fastapi_app.dependency_overrides.pop(get_identity_provider, None)

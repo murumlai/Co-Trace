@@ -181,6 +181,44 @@ def map_groups_to_roles(
     return mapper.map_groups(groups)
 
 
+def resolve_authorized_products(
+    groups: Iterable[str],
+    login: str = "",
+    *,
+    scope_spec: str | None = None,
+    extra_products: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Resolve authorized product codes for Manager cross-user scoping."""
+    raw = settings.RBAC_MANAGER_PRODUCT_SCOPES if scope_spec is None else scope_spec
+    identities: set[str] = set()
+    if login.strip():
+        identities.add(login.strip().lower())
+    for grp in groups:
+        identities.update(GroupRoleMapper._candidate_keys(grp))
+
+    products: list[str] = []
+    seen: set[str] = set()
+    for item in extra_products:
+        code = str(item).strip().upper()
+        if code and code not in seen:
+            seen.add(code)
+            products.append(code)
+
+    for clause in (raw or "").split(";"):
+        clause = clause.strip()
+        if "=" not in clause:
+            continue
+        key, vals = clause.split("=", 1)
+        if key.strip().lower() not in identities:
+            continue
+        for prod in vals.split(","):
+            code = prod.strip().upper()
+            if code and code not in seen:
+                seen.add(code)
+                products.append(code)
+    return tuple(products)
+
+
 MAX_PRIVILEGED_SESSION_TTL_S = 28800  # 8 hours
 
 

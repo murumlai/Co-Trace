@@ -24,6 +24,7 @@ def compare_jobs(
     target_metric: str | None = None,
     target_percent: float | None = None,
     history_complete: bool = True,
+    allow_cross_owner: bool = False,
 ) -> dict:
     if not current.batch.batch_fingerprint:
         return _unavailable("Current batch fingerprint is unavailable")
@@ -55,7 +56,7 @@ def compare_jobs(
     for candidate in sorted(candidates, key=lambda job: (job.created_at, job.job_id), reverse=True):
         if candidate.job_id == current.job_id:
             continue
-        if candidate.owner_id != current.owner_id:
+        if not allow_cross_owner and candidate.owner_id != current.owner_id:
             rejection_reasons.add("owner")
             continue
         if candidate.created_at >= current.created_at:

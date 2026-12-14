@@ -158,6 +158,8 @@ class Settings:
     RBAC_GROUP_MANAGER: list[str] = _env_csv("RBAC_GROUP_MANAGER")
     RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
     RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
+    # Optional manager product-scope map: "group_or_login=PROD1,PROD2;other=PROD3"
+    RBAC_MANAGER_PRODUCT_SCOPES: str = os.getenv("RBAC_MANAGER_PRODUCT_SCOPES", "").strip()
 
     # --- IIS Windows Integrated Auth (AUTH_MODE=iis_headers) ---
     IIS_PROXY_SHARED_SECRET: str = os.getenv("IIS_PROXY_SHARED_SECRET", "").strip()
@@ -167,6 +169,7 @@ class Settings:
     IIS_GROUPS_HEADER: str = os.getenv("IIS_GROUPS_HEADER", "X-Authenticated-Groups").strip()
     IIS_EMAIL_HEADER: str = os.getenv("IIS_EMAIL_HEADER", "X-Authenticated-Email").strip()
     IIS_NAME_HEADER: str = os.getenv("IIS_NAME_HEADER", "X-Authenticated-Name").strip()
+    IIS_PRODUCTS_HEADER: str = os.getenv("IIS_PRODUCTS_HEADER", "X-Authenticated-Products").strip()
 
     # --- Microsoft Entra ID OIDC (AUTH_MODE=entra_oidc) ---
     ENTRA_TENANT_ID: str = os.getenv("ENTRA_TENANT_ID", "").strip()
