@@ -58,6 +58,7 @@ from .dependencies import (
     get_knowledge_store,
     get_orchestrator,
     get_playbook_store,
+    get_product_policy_store,
     get_registry,
 )
 from .knowledge import parsing
@@ -74,6 +75,7 @@ from .knowledge.summarizer import ProductKnowledgeError, is_llm_backend_availabl
 from .logging_config import setup_backend_logging, write_frontend_log
 from .models import AcronymRollbackRequest, AcronymUpsertRequest, AdminLoginRequest, BatchMetadata, FeedbackCreateRequest, FeedbackEntry, FrontendLogRequest, InvestigationActionCreateRequest, InvestigationActionEntry, InvestigationActionEvent, InvestigationActionUpdateRequest, JobListResponse, JobSummary
 from .investigation_action_store import ActionNotFound, ActionStoreUnavailable, ActionVersionConflict
+from .product_policy import ProductPolicyUpsertRequest
 from .redaction import redact
 from .record_views import build_debug_packet, group_units_by_serial
 from .upload_storage import UploadStorageError, save_uploads
@@ -1569,6 +1571,7 @@ def knowledge_stage_approve(
     ingestion: Any = Depends(get_knowledge_ingestion),
     retriever: Any = Depends(get_knowledge_retriever),
     staging: Any = Depends(get_knowledge_staging),
+    product_policy: Any = Depends(get_product_policy_store),
 ) -> dict:
     """Step 2 of two-step curator upload: approve scrubbed preview and trigger summarization."""
     try:
@@ -1576,6 +1579,7 @@ def knowledge_stage_approve(
             stage_id,
             approved_by=user.login,
             dest_dir=settings.PRODUCT_KNOWLEDGE_DOCS_DIR,
+            product_policy=product_policy,
         )
     except StagingNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -1943,6 +1947,63 @@ def _run_uploaded_document_knowledge_job(
         message=f"Ingested {filename}",
         manifest=manifest,
     )
+
+
+@app.get("/api/policy/products")
+def list_product_policies(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    policy: Any = Depends(get_product_policy_store),
+) -> dict:
+    return {
+        "strict_mode": settings.STRICT_PRODUCT_CLASSIFICATION,
+        "entries": [entry.model_dump() for entry in policy.list_entries()],
+    }
+
+
+@app.post("/api/policy/products")
+def upsert_product_policy(
+    req: ProductPolicyUpsertRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    policy: Any = Depends(get_product_policy_store),
+) -> dict:
+    try:
+        entry = policy.set_classification(
+            req.product_code,
+            req.classification,
+            actor=user.login,
+            notes=req.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _audit(
+        request,
+        user,
+        action="policy.product_upsert",
+        resource_type="product_policy",
+        resource_id=entry.product_code,
+        metadata={"classification": entry.classification},
+    )
+    return entry.model_dump()
+
+
+@app.delete("/api/policy/products/{product_code}")
+def delete_product_policy(
+    product_code: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    policy: Any = Depends(get_product_policy_store),
+) -> dict:
+    if not policy.delete_entry(product_code):
+        raise HTTPException(404, "Product policy entry not found")
+    _audit(
+        request,
+        user,
+        action="policy.product_delete",
+        resource_type="product_policy",
+        resource_id=product_code.strip().upper(),
+    )
+    return {"deleted": product_code.strip().upper()}
 
 
 @app.get("/api/health/live")

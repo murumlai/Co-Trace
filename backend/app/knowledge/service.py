@@ -14,7 +14,9 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from ..audit_log import get_audit_logger
 from ..config import settings
+from ..product_policy import ProductPolicyStore, get_default_product_policy_store
 from ..redaction import check_egress_safe
 from . import parsing, summarizer as summarizer_mod
 from .models import (
@@ -46,9 +48,11 @@ class KnowledgeIngestionService:
         self,
         store: KnowledgeStore | None = None,
         summarizer: LlmSectionSummarizer | None = None,
+        product_policy: ProductPolicyStore | None = None,
     ) -> None:
         self._store = store or KnowledgeStore()
         self._summarizer = summarizer or LlmSectionSummarizer()
+        self._product_policy = product_policy
 
     @property
     def store(self) -> KnowledgeStore:
@@ -191,6 +195,36 @@ class KnowledgeIngestionService:
         meta: SourceDocumentMeta,
         progress: IngestionProgress | None = None,
     ) -> list[KnowledgeSection]:
+        policy = self._product_policy if self._product_policy is not None else get_default_product_policy_store()
+        decision = policy.check_ai_egress(doc.product_code)
+        if not decision.allowed:
+            log.warning(
+                "Blocked LLM summarization for document %s (product=%s, classification=%s, reason=%s).",
+                doc.filename,
+                decision.product_code,
+                decision.classification,
+                decision.reason,
+            )
+            try:
+                get_audit_logger().record(
+                    action="ai.egress_blocked",
+                    outcome="denied",
+                    resource_type="knowledge_document",
+                    resource_id=doc.filename,
+                    actor_id=meta.uploaded_by or "system",
+                    actor_login=meta.uploaded_by or "system",
+                    metadata={
+                        "product_code": decision.product_code,
+                        "classification": decision.classification,
+                        "reason": decision.reason,
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to emit knowledge ai.egress_blocked audit record for %s", doc.filename)
+            raise ProductKnowledgeError(
+                f"LLM summarization is blocked for product '{decision.product_code}' "
+                f"(classification: {decision.classification})."
+            )
         out: list[KnowledgeSection] = []
         total = len(parsed_sections)
         for i, section in enumerate(parsed_sections, start=1):
@@ -409,6 +443,7 @@ class KnowledgeStagingStore:
         *,
         approved_by: str,
         dest_dir: str,
+        product_policy: ProductPolicyStore | None = None,
     ) -> tuple[StagedDocumentRecord, str]:
         with self._lock:
             item = self._records.get(stage_id)
@@ -422,6 +457,13 @@ class KnowledgeStagingStore:
             if not record.egress_safe:
                 raise ProductKnowledgeError(
                     f"Staged document '{stage_id}' failed pre-send DLP check and cannot be approved for AI summarization."
+                )
+            policy = product_policy if product_policy is not None else get_default_product_policy_store()
+            decision = policy.check_ai_egress(record.product_code)
+            if not decision.allowed:
+                raise ProductKnowledgeError(
+                    f"LLM summarization is blocked for product '{decision.product_code}' "
+                    f"(classification: {decision.classification})."
                 )
             if not os.path.isfile(staged_path):
                 raise StagingNotFoundError(f"Staged file for '{stage_id}' is no longer present on disk.")

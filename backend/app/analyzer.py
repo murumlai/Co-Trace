@@ -11,10 +11,12 @@ import logging
 from collections.abc import Callable
 
 from . import analysis_cache, copilot_client, llm_client, redaction
+from .audit_log import get_audit_logger
 from .job_registry import Job
 from .knowledge.acronym_glossary import AcronymGlossaryContext
 from .knowledge.models import KnowledgeContext
 from .models import AnalysisResult, EvidenceReference, LlmAnalysisResult, UnitRecord
+from .product_policy import ProductPolicyStore, get_default_product_policy_store
 from .record_views import _normalize_msg, signature_for
 log = logging.getLogger("cotrace.analyzer")
 
@@ -81,6 +83,7 @@ def analyze_job(
     knowledge_retriever: object | None = None,
     acronym_glossary: object | None = None,
     playbook_store: object | None = None,
+    product_policy: ProductPolicyStore | None = None,
 ) -> None:
     """Populate root cause / solution for all failed units, using the cache.
 
@@ -131,6 +134,7 @@ def analyze_job(
             knowledge_retriever=knowledge_retriever,
             acronym_glossary=acronym_glossary,
             playbook_store=playbook_store,
+            product_policy=product_policy,
             progress_callback=(
                 lambda message, stage: progress_callback(
                     len(completed_signatures),
@@ -187,6 +191,7 @@ def _analyze_unit(
     knowledge_retriever: object | None = None,
     acronym_glossary: object | None = None,
     playbook_store: object | None = None,
+    product_policy: ProductPolicyStore | None = None,
 ) -> str:
     from . import analysis_cache as _ac_module  # avoid circular at import time
     _cache: object = cache if cache is not None else _ac_module._default_cache
@@ -226,6 +231,50 @@ def _analyze_unit(
     knowledge = _retrieve_knowledge(rec, knowledge_retriever)
     rec.evidence_references = _evidence_references(rec, snippet, context_source, knowledge)
     glossary = _resolve_glossary(rec, acronym_glossary, snippet)
+
+    policy = product_policy if product_policy is not None else get_default_product_policy_store()
+    egress_decision = policy.check_ai_egress(rec.product_code)
+    if not egress_decision.allowed:
+        log.warning(
+            "Product policy forced offline_stub for unit %s (product=%s, classification=%s, reason=%s).",
+            rec.unit_id,
+            egress_decision.product_code,
+            egress_decision.classification,
+            egress_decision.reason,
+        )
+        try:
+            get_audit_logger().record(
+                action="ai.egress_blocked",
+                outcome="denied",
+                resource_type="product_policy",
+                resource_id=egress_decision.product_code,
+                actor_id=getattr(job, "owner_id", "") or "system",
+                actor_login=getattr(job, "owner_login", "") or "system",
+                metadata={
+                    "unit_id": rec.unit_id,
+                    "product_code": egress_decision.product_code,
+                    "classification": egress_decision.classification,
+                    "reason": egress_decision.reason,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("Failed to emit product policy ai.egress_blocked audit record.")
+        stub_root, stub_solution, _ = llm_client._offline_stub(rec.error_code, err_msg)
+        stub_root, stub_solution = _apply_exact_knowledge_fallback(rec, knowledge, stub_root, stub_solution)
+        policy_analysis = AnalysisResult(
+            root_cause=stub_root,
+            suggested_solution=(
+                f"{stub_solution} (AI egress blocked by product classification policy: "
+                f"{egress_decision.classification})"
+            ),
+            source="stub",
+            analysis_origin_unit_id=rec.unit_id,
+            needs_more_evidence=True,
+        )
+        rec.analysis_cache_key = None
+        _apply_analysis_to_record(rec, policy_analysis, evidence_consumed=True)
+        return "stub"
+
     cache_key = _cache.make_key(
         error_code=rec.error_code,
         error_message=err_msg,
@@ -684,6 +733,7 @@ def reanalyze_unit(
     knowledge_retriever: object | None = None,
     acronym_glossary: object | None = None,
     playbook_store: object | None = None,
+    product_policy: ProductPolicyStore | None = None,
 ) -> UnitRecord | None:
     """Force a fresh per-unit LLM call, bypassing the signature cache."""
     for rec in job.records:
@@ -697,6 +747,7 @@ def reanalyze_unit(
                 knowledge_retriever=knowledge_retriever,
                 acronym_glossary=acronym_glossary,
                 playbook_store=playbook_store,
+                product_policy=product_policy,
             )
             return rec
     return None
@@ -723,12 +774,14 @@ class AnalyzerService:
         knowledge_retriever: object | None = None,
         acronym_glossary: object | None = None,
         playbook_store: object | None = None,
+        product_policy: ProductPolicyStore | None = None,
     ) -> None:
         self._analyze_failure: AnalyzeFailure = analyze_failure or llm_client.analyze_with_metrics
         self._cache = cache  # None ⇒ module default inside analyze_job/_analyze_unit
         self._knowledge_retriever = knowledge_retriever
         self._acronym_glossary = acronym_glossary
         self._playbook_store = playbook_store
+        self._product_policy = product_policy
 
     def analyze_job(
         self,
@@ -744,6 +797,7 @@ class AnalyzerService:
             knowledge_retriever=self._knowledge_retriever,
             acronym_glossary=self._acronym_glossary,
             playbook_store=self._playbook_store,
+            product_policy=self._product_policy,
         )
 
     def reanalyze_unit(self, job: Job, unit_id: str) -> UnitRecord | None:
@@ -760,6 +814,7 @@ class AnalyzerService:
                     knowledge_retriever=self._knowledge_retriever,
                     acronym_glossary=self._acronym_glossary,
                     playbook_store=self._playbook_store,
+                    product_policy=self._product_policy,
                 )
                 return rec
         return None
