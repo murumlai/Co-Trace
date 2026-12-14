@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildManagerCsv, createManagerReportSnapshot, csvCell, managerReportFilename } from './managerReport.js'
+import { buildStakeholderCsv, createStakeholderReportSnapshot, csvCell, stakeholderReportFilename } from './stakeholderReport.js'
 
 test('escapes CSV delimiters, quotes, line breaks, and spreadsheet formulas', () => {
   assert.equal(csvCell('a,b"c\nd'), '"a,b""c\nd"')
@@ -11,7 +11,7 @@ test('escapes CSV delimiters, quotes, line breaks, and spreadsheet formulas', ()
 })
 
 test('exports active scope, completeness, KPIs, and aggregate tables', () => {
-  const csv = buildManagerCsv({
+  const csv = buildStakeholderCsv({
     batch: {
       display_name: 'Line 7', product_codes: ['P1'], included_run_count: 2,
       discovered_run_count: 3, parse_excluded_count: 1, incomplete_folder_count: 0,
@@ -58,7 +58,7 @@ test('exports active scope, completeness, KPIs, and aggregate tables', () => {
 })
 
 test('exports unavailable rates distinctly from observed zero success', () => {
-  const csv = buildManagerCsv({
+  const csv = buildStakeholderCsv({
     batch: {},
     scope: {},
     summary: {
@@ -75,10 +75,10 @@ test('exports unavailable rates distinctly from observed zero success', () => {
 
 test('creates a bounded filesystem-safe report filename', () => {
   assert.equal(
-    managerReportFilename('job/7', 'P1 LOT-A', '2026-09-24T10:11:12.123Z'),
+    stakeholderReportFilename('job/7', 'P1 LOT-A', '2026-09-24T10:11:12.123Z'),
     'co-trace_job-7_P1-LOT-A_2026-09-24T10-11-12Z.csv',
   )
-  assert.match(managerReportFilename('='.repeat(200)), /^co-trace_batch_/)
+  assert.match(stakeholderReportFilename('='.repeat(200)), /^co-trace_batch_/)
 })
 
 test('captures an immutable scoped snapshot and excludes unrelated actions', () => {
@@ -94,7 +94,7 @@ test('captures an immutable scoped snapshot and excludes unrelated actions', () 
     { action_id: 'a4', signature: 'sig-2', next_action: 'Exclude family' },
   ]
 
-  const snapshot = createManagerReportSnapshot({
+  const snapshot = createStakeholderReportSnapshot({
     jobId: 'job-1',
     scopeKey: 'scope-1',
     data,

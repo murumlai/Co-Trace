@@ -27,7 +27,7 @@ function categoryBadge(category) {
 }
 
 export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
-  const { isAdmin } = useAuth()
+  const { isAdmin, canCurateKnowledge = isAdmin, canDeleteKnowledgePack = isAdmin } = useAuth()
   const [status, setStatus] = useState(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
@@ -302,7 +302,7 @@ export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
             diagnosis sends only matched summaries, never whole documents.
           </p>
         </div>
-        {isAdmin && (
+        {canCurateKnowledge && (
           <div className="flex flex-wrap gap-2">
             <input
               ref={fileInput}
@@ -378,7 +378,7 @@ export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
         />
       )}
 
-      <PlaybookManager canEdit={isAdmin} focusId={reviewFilter?.playbookId} />
+      <PlaybookManager canEdit={canCurateKnowledge} focusId={reviewFilter?.playbookId} />
       {manifest?.generated_at && (
         <p className="text-xs text-muted mb-4">
           Generated {manifest.generated_at.replace('T', ' ').slice(0, 19)} · hash{' '}
@@ -429,7 +429,7 @@ export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
                         <span className="text-warning">· {doc.warnings.length} warning(s)</span>
                       )}
                     </span>
-                    {isAdmin && (
+                    {canCurateKnowledge && (
                       <button
                         className="text-danger hover:underline focus-ring rounded px-1"
                         onClick={() => deleteDocument(doc)}
@@ -464,7 +464,7 @@ export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
         </div>
       )}
 
-      <AcronymGlossary canEdit={isAdmin} />
+      <AcronymGlossary canEdit={canCurateKnowledge} />
 
       {manifest?.warnings?.length > 0 && (
         <Panel className="p-4 mt-6 border-warning/30 bg-warning/10">
@@ -479,7 +479,7 @@ export default function Knowledge({ jobId, reviewFilter, onClearReview }) {
         </Panel>
       )}
 
-      {isAdmin && products.length > 0 && (
+      {canDeleteKnowledgePack && products.length > 0 && (
         <div className="mt-8">
           <button
             className="text-xs text-danger hover:underline focus-ring rounded px-1"

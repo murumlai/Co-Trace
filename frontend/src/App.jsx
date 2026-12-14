@@ -4,7 +4,7 @@ import { AuthProvider, useAuth } from './auth'
 import AdminDialog from './components/AdminDialog'
 import Home from './pages/Home'
 import Engineer from './pages/Engineer'
-import Manager from './pages/Manager'
+import Stakeholders from './pages/Stakeholders'
 import Knowledge from './pages/Knowledge'
 import About from './pages/About'
 import RecentBatches from './components/RecentBatches'
@@ -12,7 +12,7 @@ import { debugLog, log } from './logger'
 import { monitorJob } from './jobMonitoring'
 import {
   DEFAULT_ENGINEER_VIEW_STATE,
-  DEFAULT_MANAGER_SCOPE,
+  DEFAULT_STAKEHOLDER_SCOPE,
   loadWorkspaceState,
   resolveDrillDownSelection,
   saveWorkspaceState,
@@ -22,7 +22,7 @@ import {
 const TABS = [
   ['home', 'Home'],
   ['engineer', 'Engineer'],
-  ['manager', 'Manager'],
+  ['stakeholders', 'Stakeholders'],
   ['knowledge', 'Knowledge'],
   ['about', 'About'],
 ]
@@ -34,7 +34,25 @@ function relPath(file) {
 const preferredViewKey = (username) => `cotrace-results-view:${String(username || '').toLocaleLowerCase()}`
 
 function Shell() {
-  const { checking, isAuthed, workspaceId: username, isAdmin, logout, notice, clearNotice } = useAuth()
+  const {
+    user,
+    roles,
+    checking,
+    redirectingToSso,
+    isAuthed,
+    sessionExpired,
+    authError,
+    workspaceId: username,
+    isAdmin,
+    canUpload,
+    canMutateEngineer,
+    canUseDevAdminLogin,
+    logout,
+    signInWithSso,
+    retryAuth,
+    notice,
+    clearNotice,
+  } = useAuth()
   const [theme, setTheme] = useState(() => localStorage.getItem('cotrace-theme') || 'light')
   const [tab, setTab] = useState('home')
   const [jobId, setJobId] = useState(null)
@@ -50,7 +68,7 @@ function Shell() {
   const [engineerViewState, setEngineerViewState] = useState({ ...DEFAULT_ENGINEER_VIEW_STATE })
   const [engineerFeedbackDrafts, setEngineerFeedbackDrafts] = useState({})
   const [engineerActionDrafts, setEngineerActionDrafts] = useState({})
-  const [managerScope, setManagerScope] = useState({ ...DEFAULT_MANAGER_SCOPE })
+  const [stakeholderScope, setStakeholderScope] = useState({ ...DEFAULT_STAKEHOLDER_SCOPE })
   const [knowledgeReview, setKnowledgeReview] = useState(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [adminOpen, setAdminOpen] = useState(false)
@@ -106,18 +124,18 @@ function Shell() {
     if (workspaceOwner.current === username) return
     workspaceOwner.current = username
     const savedView = localStorage.getItem(preferredViewKey(username))
-    setPreferredResultsView(savedView === 'manager' ? 'manager' : 'engineer')
+    setPreferredResultsView(savedView === 'stakeholders' ? 'stakeholders' : 'engineer')
     const restored = loadWorkspaceState(sessionStorage, username, window.location.search)
     if (!window.location.search) {
       restored.tab = 'home'
       restored.jobId = null
       restored.drillDown = null
       restored.engineer = { ...DEFAULT_ENGINEER_VIEW_STATE }
-      restored.managerScope = { ...DEFAULT_MANAGER_SCOPE }
+      restored.stakeholderScope = { ...DEFAULT_STAKEHOLDER_SCOPE }
     }
     setTab(restored.tab)
     setEngineerViewState(restored.engineer)
-    setManagerScope(restored.managerScope)
+    setStakeholderScope(restored.stakeholderScope)
     setEngineerDrillDown(restored.drillDown)
     setRestoreCandidateId(restored.jobId)
     setWorkspaceReady(true)
@@ -131,13 +149,13 @@ function Shell() {
       tab,
       jobId: jobId || activeJobId || restoreCandidateId,
       engineer: engineerViewState,
-      managerScope,
+      stakeholderScope,
       drillDown: engineerDrillDown,
     }
     saveWorkspaceState(sessionStorage, username, workspace)
     const search = workspaceSearch(workspace, window.location.search)
     window.history.replaceState(null, '', `${window.location.pathname}${search}${window.location.hash}`)
-  }, [activeJobId, engineerDrillDown, engineerViewState, isAuthed, jobId, managerScope, restoreCandidateId, restoringWorkspace, tab, username, workspaceReady])
+  }, [activeJobId, engineerDrillDown, engineerViewState, isAuthed, jobId, stakeholderScope, restoreCandidateId, restoringWorkspace, tab, username, workspaceReady])
 
   const drillDownDescriptorKey = JSON.stringify({
     attempt_id: engineerDrillDown?.attempt_id,
@@ -147,7 +165,7 @@ function Shell() {
     lot_id: engineerDrillDown?.lot_id,
     exact: engineerDrillDown?.exact,
   })
-  const managerScopeKey = JSON.stringify(managerScope)
+  const stakeholderScopeKey = JSON.stringify(stakeholderScope)
 
   useEffect(() => {
     if (!jobId || !engineerDrillDown || engineerDrillDown.exact) return undefined
@@ -160,7 +178,7 @@ function Shell() {
       return undefined
     }
 
-    api.manager(jobId, managerScope).then(
+    api.stakeholders(jobId, stakeholderScope).then(
       (data) => {
         if (active) setEngineerDrillDown(resolveDrillDownSelection(data, descriptor))
       },
@@ -175,7 +193,7 @@ function Shell() {
     return () => {
       active = false
     }
-  }, [drillDownDescriptorKey, jobId, managerScopeKey])
+  }, [drillDownDescriptorKey, jobId, stakeholderScopeKey])
 
   useEffect(() => {
     if (!workspaceReady || !isAuthed || !username) return undefined
@@ -183,7 +201,7 @@ function Shell() {
       const restored = loadWorkspaceState(sessionStorage, username, window.location.search, { navigation: true })
       setTab(restored.tab)
       setEngineerViewState((current) => ({ ...current, ...restored.engineer }))
-      setManagerScope(restored.managerScope)
+      setStakeholderScope(restored.stakeholderScope)
       setEngineerDrillDown(restored.drillDown)
       const currentJobId = jobId || restoreCandidateId
       if (restored.jobId && restored.jobId !== currentJobId) {
@@ -216,7 +234,7 @@ function Shell() {
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
     setEngineerActionDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     setWarnings(jobWarnings)
     setTab(preferredResultsView)
     loadRecentJobs({ replace: true })
@@ -433,7 +451,7 @@ function Shell() {
   }
 
   const setResultsViewPreference = (nextView) => {
-    const value = nextView === 'manager' ? 'manager' : 'engineer'
+    const value = nextView === 'stakeholders' ? 'stakeholders' : 'engineer'
     setPreferredResultsView(value)
     localStorage.setItem(preferredViewKey(username), value)
   }
@@ -442,13 +460,13 @@ function Shell() {
     setEngineerDrillDown(null)
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     setRestoreCandidateId(job.job_id)
     navigateToTab(preferredResultsView, {
       jobId: job.job_id,
       drillDown: null,
       engineer: DEFAULT_ENGINEER_VIEW_STATE,
-      managerScope: DEFAULT_MANAGER_SCOPE,
+      stakeholderScope: DEFAULT_STAKEHOLDER_SCOPE,
     })
     await restoreWorkspaceJob(job.job_id)
   }
@@ -457,7 +475,7 @@ function Shell() {
     tab,
     jobId: jobId || activeJobId || restoreCandidateId,
     engineer: engineerViewState,
-    managerScope,
+    stakeholderScope,
     drillDown: engineerDrillDown,
     ...overrides,
   })
@@ -486,12 +504,12 @@ function Shell() {
     setEngineerViewState({ ...DEFAULT_ENGINEER_VIEW_STATE })
     setEngineerFeedbackDrafts({})
     setEngineerActionDrafts({})
-    setManagerScope({ ...DEFAULT_MANAGER_SCOPE })
+    setStakeholderScope({ ...DEFAULT_STAKEHOLDER_SCOPE })
     navigateToTab('home', {
       jobId: null,
       drillDown: null,
       engineer: DEFAULT_ENGINEER_VIEW_STATE,
-      managerScope: DEFAULT_MANAGER_SCOPE,
+      stakeholderScope: DEFAULT_STAKEHOLDER_SCOPE,
     })
   }
 
@@ -573,6 +591,68 @@ function Shell() {
     onLoadMore: () => loadRecentJobs(),
   }
 
+  if (checking || redirectingToSso) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-bg px-6">
+        <div role="status" className="rounded-panel border border-border bg-surface p-8 text-center shadow-sm max-w-md w-full">
+          <p className="font-display text-lg font-bold text-ink">
+            {redirectingToSso ? 'Redirecting to Enterprise SSO…' : 'Checking enterprise session…'}
+          </p>
+          <p className="mt-2 text-sm text-muted">
+            {redirectingToSso
+              ? 'Opening Microsoft Enterprise Single Sign-On.'
+              : 'Verifying your signed-in identity and RBAC roles.'}
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (!isAuthed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-bg px-6">
+        <div role="region" aria-labelledby="sso-signin-title" className="rounded-panel border border-border bg-surface p-8 shadow-md max-w-md w-full space-y-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent">
+              <span className="font-display text-sm font-extrabold text-white">CT</span>
+            </div>
+            <div>
+              <h1 id="sso-signin-title" className="font-display text-xl font-bold text-ink">
+                {sessionExpired ? 'Session expired' : 'Sign in to Co-Trace'}
+              </h1>
+              <p className="text-xs text-muted">Enterprise Single Sign-On required</p>
+            </div>
+          </div>
+          <p className="text-sm text-muted">
+            {authError || (sessionExpired
+              ? 'Your authenticated session has expired or been revoked. Sign in again to continue.'
+              : 'Authenticate with your enterprise account to access manufacturing test logs and diagnoses.')}
+          </p>
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={signInWithSso}
+              className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:opacity-90 focus-ring"
+            >
+              Sign in with Enterprise SSO
+            </button>
+            <button
+              type="button"
+              onClick={retryAuth}
+              className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted transition-colors hover:bg-surface-2 hover:text-ink focus-ring"
+            >
+              Retry session check
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const userDisplay = user?.login || user?.username || 'user'
+  const roleLabel = roles.length ? roles.join(', ') : 'viewer'
+  const showSsoSignOut = user?.auth_method === 'entra_oidc'
+
   return (
     <div className="min-h-screen">
       <header className="sticky top-0 z-20 border-b border-border bg-surface/80 backdrop-blur">
@@ -594,7 +674,7 @@ function Shell() {
             <div className="hidden lg:flex items-center gap-3">
               <RecentBatches {...recentBatchProps} />
               <ThemeSwitch />
-              {(batchRunning || monitoringPaused) && (
+              {canMutateEngineer && (batchRunning || monitoringPaused) && (
                 <button
                   onClick={stopBatch}
                   className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-danger transition-colors duration-150 hover:border-danger hover:bg-danger/5 focus-ring"
@@ -602,13 +682,30 @@ function Shell() {
                   Stop batch
                 </button>
               )}
-              <button
-                onClick={toggleAdmin}
-                disabled={checking || leavingAdmin}
-                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+              <div
+                className="flex items-center gap-2 rounded-lg border border-border bg-surface-2 px-3 py-1.5 text-xs"
+                title={`Signed in as ${userDisplay} (${roleLabel})`}
               >
-                {isAdmin ? 'Exit Admin' : 'Admin'}
-              </button>
+                <span className="font-semibold text-ink">{userDisplay}</span>
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-medium text-accent">{roleLabel}</span>
+              </div>
+              {canUseDevAdminLogin && (
+                <button
+                  onClick={toggleAdmin}
+                  disabled={checking || leavingAdmin}
+                  className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+                >
+                  {isAdmin ? 'Exit Admin' : 'Admin'}
+                </button>
+              )}
+              {showSsoSignOut && (
+                <button
+                  onClick={() => logout().catch(() => setAdminError('Could not sign out. Check the connection and try again.'))}
+                  className="rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-ink focus-ring"
+                >
+                  Sign out
+                </button>
+              )}
             </div>
 
             <button
@@ -624,11 +721,15 @@ function Shell() {
 
           {menuOpen && (
             <div id="mobile-navigation" className="lg:hidden mb-3 rounded-panel border border-border bg-surface shadow-md p-4 flex flex-col gap-2">
+              <div className="flex items-center justify-between rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs">
+                <span className="font-semibold text-ink">{userDisplay}</span>
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-medium text-accent">{roleLabel}</span>
+              </div>
               {TABS.map(([id, label]) => (
                 <NavButton key={id} id={id} label={label} />
               ))}
               <RecentBatches {...recentBatchProps} mobile />
-              {(batchRunning || monitoringPaused) && (
+              {canMutateEngineer && (batchRunning || monitoringPaused) && (
                 <button
                   onClick={stopBatch}
                   className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-danger focus-ring"
@@ -637,13 +738,23 @@ function Shell() {
                 </button>
               )}
               <ThemeSwitch className="justify-center" />
-              <button
-                onClick={toggleAdmin}
-                disabled={checking || leavingAdmin}
-                className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
-              >
-                {isAdmin ? 'Exit Admin' : 'Admin'}
-              </button>
+              {canUseDevAdminLogin && (
+                <button
+                  onClick={toggleAdmin}
+                  disabled={checking || leavingAdmin}
+                  className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
+                >
+                  {isAdmin ? 'Exit Admin' : 'Admin'}
+                </button>
+              )}
+              {showSsoSignOut && (
+                <button
+                  onClick={() => logout().catch(() => setAdminError('Could not sign out. Check the connection and try again.'))}
+                  className="rounded-lg border border-border bg-surface px-4 py-2.5 text-sm text-muted focus-ring"
+                >
+                  Sign out
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -704,6 +815,7 @@ function Shell() {
             onStartBatch={startBatch}
             onStopBatch={stopBatch}
             onResumeBatch={resumeBatch}
+            canUpload={canUpload}
             processing={batchRunning}
             monitoringPaused={monitoringPaused}
             progress={batchProgress}
@@ -718,7 +830,7 @@ function Shell() {
             jobId={jobId}
             drillDown={engineerDrillDown}
             onClearDrillDown={() => setEngineerDrillDown(null)}
-            onReturnToManager={() => navigateToTab('manager')}
+            onReturnToStakeholders={() => navigateToTab('stakeholders')}
             onReviewKnowledge={openKnowledgeReview}
             initialViewState={engineerViewState}
             onViewStateChange={setEngineerViewState}
@@ -728,12 +840,12 @@ function Shell() {
             onActionDraftsChange={setEngineerActionDrafts}
           />
         )}
-        {tab === 'manager' && (
-          <Manager
+        {tab === 'stakeholders' && (
+          <Stakeholders
             jobId={jobId}
             onDrillDown={openEngineerDrillDown}
-            scope={managerScope}
-            onScopeChange={setManagerScope}
+            scope={stakeholderScope}
+            onScopeChange={setStakeholderScope}
           />
         )}
         {tab === 'knowledge' && (

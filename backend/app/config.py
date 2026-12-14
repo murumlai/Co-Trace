@@ -22,6 +22,10 @@ def _env_hosts(name: str, default: str = "") -> list[str]:
     return [h.strip().lower().rstrip(".") for h in os.getenv(name, default).split(",") if h.strip()]
 
 
+def _env_csv(name: str, default: str = "") -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
 # Repo root = two levels above this file (backend/app/config.py -> repo root).
 # Product-knowledge artifacts are generated here regardless of the process CWD.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -43,6 +47,8 @@ _COPILOT_TLS_TRUST_OPTIONS = frozenset({"system", "certifi"})
 _COPILOT_CLI_REASONING_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _COPILOT_CLI_AUTO_TIERS = frozenset({"", "balance", "intelligence"})
 _COPILOT_CLI_AUTO_TIER_ALIASES = {"standard": "balance"}
+ENVIRONMENTS = frozenset({"development", "production"})
+AUTH_MODES = frozenset({"iis_headers", "entra_oidc", "dev_local"})
 
 
 def normalize_cli_auto_tier(value: str | None) -> str:
@@ -144,24 +150,76 @@ class Settings:
     # usage. Adjust this if your internal credit accounting uses a different unit.
     LLM_TOKEN_CREDIT_SIZE: int = int(os.getenv("LLM_TOKEN_CREDIT_SIZE", "1000"))
 
+    # --- Environment, Authentication & RBAC ---
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
+    AUTH_MODE: str = os.getenv("AUTH_MODE", "entra_oidc").strip().lower()
+    RBAC_GROUP_VIEWER: list[str] = _env_csv("RBAC_GROUP_VIEWER")
+    RBAC_GROUP_ENGINEER: list[str] = _env_csv("RBAC_GROUP_ENGINEER")
+    RBAC_GROUP_STAKEHOLDER: list[str] = _env_csv("RBAC_GROUP_STAKEHOLDER")
+    RBAC_GROUP_CURATOR: list[str] = _env_csv("RBAC_GROUP_CURATOR")
+    RBAC_GROUP_ADMIN: list[str] = _env_csv("RBAC_GROUP_ADMIN")
+    # Optional stakeholder product-scope map: "group_or_login=PROD1,PROD2;other=PROD3"
+    RBAC_STAKEHOLDER_PRODUCT_SCOPES: str = os.getenv("RBAC_STAKEHOLDER_PRODUCT_SCOPES", "").strip()
+
+    # --- IIS Windows Integrated Auth (AUTH_MODE=iis_headers) ---
+    IIS_PROXY_SHARED_SECRET: str = os.getenv("IIS_PROXY_SHARED_SECRET", "").strip()
+    IIS_PROXY_SECRET_HEADER: str = os.getenv("IIS_PROXY_SECRET_HEADER", "X-CoTrace-Proxy-Secret").strip()
+    IIS_TRUSTED_PROXY_IPS: list[str] = _env_csv("IIS_TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    IIS_USER_HEADER: str = os.getenv("IIS_USER_HEADER", "X-Authenticated-User").strip()
+    IIS_GROUPS_HEADER: str = os.getenv("IIS_GROUPS_HEADER", "X-Authenticated-Groups").strip()
+    IIS_EMAIL_HEADER: str = os.getenv("IIS_EMAIL_HEADER", "X-Authenticated-Email").strip()
+    IIS_NAME_HEADER: str = os.getenv("IIS_NAME_HEADER", "X-Authenticated-Name").strip()
+    IIS_PRODUCTS_HEADER: str = os.getenv("IIS_PRODUCTS_HEADER", "X-Authenticated-Products").strip()
+
+    # --- Microsoft Entra ID OIDC (AUTH_MODE=entra_oidc) ---
+    ENTRA_TENANT_ID: str = os.getenv("ENTRA_TENANT_ID", "").strip()
+    ENTRA_CLIENT_ID: str = os.getenv("ENTRA_CLIENT_ID", "").strip()
+    ENTRA_CLIENT_SECRET: str = os.getenv("ENTRA_CLIENT_SECRET", "").strip()
+    ENTRA_REDIRECT_URI: str = os.getenv("ENTRA_REDIRECT_URI", "").strip()
+    ENTRA_ISSUER: str = os.getenv("ENTRA_ISSUER", "").strip()
+    ENTRA_AUTHORIZE_URL: str = os.getenv("ENTRA_AUTHORIZE_URL", "").strip()
+    ENTRA_TOKEN_URL: str = os.getenv("ENTRA_TOKEN_URL", "").strip()
+    ENTRA_JWKS_URL: str = os.getenv("ENTRA_JWKS_URL", "").strip()
+    ENTRA_SCOPES: str = os.getenv("ENTRA_SCOPES", "openid profile email").strip()
+    ENTRA_REQUIRE_MFA_FOR_PRIVILEGED: bool = _env_flag("ENTRA_REQUIRE_MFA_FOR_PRIVILEGED", True)
+    OIDC_TX_COOKIE_NAME: str = os.getenv("OIDC_TX_COOKIE_NAME", "cotrace_oidc_tx").strip()
+
     JWT_SECRET: str = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173")
     COOKIE_SECURE: bool = _env_flag("COOKIE_SECURE", False)
     SESSION_COOKIE_NAME: str = os.getenv("SESSION_COOKIE_NAME", "session")
     SESSION_TTL_S: int = int(os.getenv("SESSION_TTL_S", str(60 * 60 * 24 * 30)))
+    ADMIN_SESSION_TTL_S: int = int(os.getenv("ADMIN_SESSION_TTL_S", str(60 * 60 * 8)))
+    SESSION_IDLE_TIMEOUT_S: int = int(os.getenv("SESSION_IDLE_TIMEOUT_S", str(60 * 30)))
+    STEP_UP_MAX_AGE_S: int = int(os.getenv("STEP_UP_MAX_AGE_S", str(60 * 15)))
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "admin")
     ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
+
+    # --- Rate limiting ---
+    RATE_LIMIT_ENABLED: bool = _env_flag("RATE_LIMIT_ENABLED", True)
+    RATE_LIMIT_WINDOW_S: int = int(os.getenv("RATE_LIMIT_WINDOW_S", "60"))
+    RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "300"))
+    RATE_LIMIT_MUTATION_MAX_REQUESTS: int = int(os.getenv("RATE_LIMIT_MUTATION_MAX_REQUESTS", "120"))
 
     # --- Jobs / storage ---
     WORK_DIR: str = os.getenv("WORK_DIR", os.path.join(os.getcwd(), ".cotrace_work"))
     JOB_TTL_S: int = int(os.getenv("JOB_TTL_S", str(60 * 60 * 24 * 30)))  # 30 days
+    SESSION_REVOCATION_FILE: str = os.getenv(
+        "SESSION_REVOCATION_FILE",
+        os.path.join(WORK_DIR, "revoked_sessions.json"),
+    )
 
-    # --- Logging ---
+    # --- Logging & Security Audit ---
     APP_DEBUG: bool = _env_flag("COTRACE_DEBUG", False) or _env_flag("APP_DEBUG", False)
     LOG_DIR: str = os.getenv("LOG_DIR", os.getcwd())
     BACKEND_LOG_FILE: str = os.getenv("BACKEND_LOG_FILE", os.path.join(LOG_DIR, "backendLog.txt"))
     FRONTEND_LOG_FILE: str = os.getenv("FRONTEND_LOG_FILE", os.path.join(LOG_DIR, "frontend_Log.txt"))
     FRONTEND_LOG_MAX_CONTEXT_CHARS: int = int(os.getenv("FRONTEND_LOG_MAX_CONTEXT_CHARS", "4000"))
+    LOG_MAX_BYTES: int = int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024)))
+    LOG_BACKUP_COUNT: int = int(os.getenv("LOG_BACKUP_COUNT", "5"))
+    AUDIT_LOG_FILE: str = os.getenv("AUDIT_LOG_FILE", os.path.join(WORK_DIR, "audit.jsonl"))
+    AUDIT_SYSLOG_HOST: str = os.getenv("AUDIT_SYSLOG_HOST", "").strip()
+    AUDIT_SYSLOG_PORT: int = int(os.getenv("AUDIT_SYSLOG_PORT", "514"))
     ANALYSIS_CACHE_ENABLED: bool = _env_flag("ANALYSIS_CACHE_ENABLED", True)
     ANALYSIS_CACHE_FILE: str = os.getenv("ANALYSIS_CACHE_FILE", os.path.join(WORK_DIR, "analysis_cache.json"))
     FEEDBACK_STORE_FILE: str = os.getenv("FEEDBACK_STORE_FILE", os.path.join(WORK_DIR, "feedback.json"))
@@ -278,12 +336,95 @@ class Settings:
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(",")
 
+    def validate_security_posture(self) -> None:
+        """Fail fast on invalid environment/auth settings or unsafe production defaults."""
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env not in ENVIRONMENTS:
+            raise RuntimeError(
+                f"ENVIRONMENT={self.ENVIRONMENT!r} is invalid. Expected one of: "
+                f"{', '.join(sorted(ENVIRONMENTS))}."
+            )
+        self.ENVIRONMENT = env
+
+        auth_mode = (self.AUTH_MODE or "").strip().lower()
+        if auth_mode not in AUTH_MODES:
+            raise RuntimeError(
+                f"AUTH_MODE={self.AUTH_MODE!r} is invalid. Expected one of: "
+                f"{', '.join(sorted(AUTH_MODES))}."
+            )
+        self.AUTH_MODE = auth_mode
+
+        provider = normalize_llm_provider(self.LLM_PROVIDER)
+        if self.ADMIN_SESSION_TTL_S <= 0 or self.ADMIN_SESSION_TTL_S > 28800:
+            raise RuntimeError(
+                "ADMIN_SESSION_TTL_S must be between 1 and 28800 seconds (8 hours)."
+            )
+        if self.SESSION_IDLE_TIMEOUT_S <= 0:
+            raise RuntimeError("SESSION_IDLE_TIMEOUT_S must be greater than 0.")
+        if self.STEP_UP_MAX_AGE_S <= 0:
+            raise RuntimeError("STEP_UP_MAX_AGE_S must be greater than 0.")
+
+        if env == "production":
+            if auth_mode == "dev_local":
+                raise RuntimeError(
+                    "AUTH_MODE='dev_local' is forbidden when ENVIRONMENT='production'. "
+                    "Configure 'iis_headers' or 'entra_oidc'."
+                )
+            if (self.ADMIN_PASSWORD or "").strip():
+                raise RuntimeError(
+                    "ADMIN_PASSWORD is retired and must not be set when ENVIRONMENT='production'. "
+                    "Grant admin access exclusively via enterprise SSO groups."
+                )
+            if provider == "copilot_cli":
+                raise RuntimeError(
+                    "LLM_PROVIDER='copilot_cli' is forbidden when ENVIRONMENT='production'. "
+                    "Use 'copilot_http' (after IAPM sign-off) or 'offline_stub'."
+                )
+            if len((self.JWT_SECRET or "").encode("utf-8")) < 32:
+                raise RuntimeError(
+                    "JWT_SECRET must be at least 32 bytes (256 bits) when ENVIRONMENT='production'."
+                )
+            if not self.COOKIE_SECURE:
+                raise RuntimeError(
+                    "COOKIE_SECURE must be enabled (1/true) when ENVIRONMENT='production'."
+                )
+            if auth_mode == "iis_headers":
+                if len(self.IIS_PROXY_SHARED_SECRET.encode("utf-8")) < 16:
+                    raise RuntimeError(
+                        "IIS_PROXY_SHARED_SECRET must be at least 16 bytes when AUTH_MODE='iis_headers' in production."
+                    )
+                if not self.IIS_TRUSTED_PROXY_IPS:
+                    raise RuntimeError(
+                        "IIS_TRUSTED_PROXY_IPS must list trusted loopback proxy IPs when AUTH_MODE='iis_headers'."
+                    )
+            if auth_mode == "entra_oidc":
+                if not self.ENTRA_CLIENT_ID or not self.ENTRA_REDIRECT_URI:
+                    raise RuntimeError(
+                        "ENTRA_CLIENT_ID and ENTRA_REDIRECT_URI are required when AUTH_MODE='entra_oidc' in production."
+                    )
+                if not self.ENTRA_REDIRECT_URI.lower().startswith("https://"):
+                    raise RuntimeError(
+                        "ENTRA_REDIRECT_URI must use https:// when ENVIRONMENT='production'."
+                    )
+                has_explicit_endpoints = all((
+                    self.ENTRA_ISSUER,
+                    self.ENTRA_AUTHORIZE_URL,
+                    self.ENTRA_TOKEN_URL,
+                    self.ENTRA_JWKS_URL,
+                ))
+                if not self.ENTRA_TENANT_ID and not has_explicit_endpoints:
+                    raise RuntimeError(
+                        "ENTRA_TENANT_ID (or explicit ENTRA_ISSUER/AUTHORIZE/TOKEN/JWKS URLs) "
+                        "is required when AUTH_MODE='entra_oidc' in production."
+                    )
+
     def validate_enterprise_only(self) -> None:
-        """Fail fast unless the AI backend is enterprise Copilot (or the local stub).
+        """Fail fast unless the AI backend and security posture are permitted.
 
         The public GitHub Models provider has been removed and public github.com
         Copilot sessions are not permitted.
         """
+        self.validate_security_posture()
         requested = (self.LLM_PROVIDER or "").strip().lower()
         env_requested = (os.getenv("LLM_PROVIDER") or "").strip().lower()
         if requested in _DEPRECATED_PROVIDER_ALIASES or env_requested in _DEPRECATED_PROVIDER_ALIASES:

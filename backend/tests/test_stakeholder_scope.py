@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.aggregator import build_manager_view, station_key
+from app.aggregator import build_stakeholder_view, station_key
 from app.models import UnitRecord
 
 
@@ -61,7 +61,7 @@ def _records() -> list[UnitRecord]:
 
 
 def test_product_filter_calculates_first_and_latest_within_selection():
-    view = build_manager_view(_records(), product_codes={"P1"})
+    view = build_stakeholder_view(_records(), product_codes={"P1"})
 
     assert view["summary"] == {
         "total_runs": 2,
@@ -88,7 +88,7 @@ def test_composed_product_lot_and_station_filters_use_exact_station_pair():
     records = _records()
     selected_station = station_key(records[2])
 
-    view = build_manager_view(
+    view = build_stakeholder_view(
         records,
         product_codes={"P2"},
         lot_ids={"LOT-2"},
@@ -103,7 +103,7 @@ def test_composed_product_lot_and_station_filters_use_exact_station_pair():
 
 
 def test_time_filter_handles_cross_midnight_and_recalculates_first_observed():
-    view = build_manager_view(
+    view = build_stakeholder_view(
         _records(),
         start_time="2026-09-21T00:00:00",
         end_time="2026-09-21T00:30:00",
@@ -122,7 +122,7 @@ def test_aware_time_filter_excludes_naive_and_missing_source_times():
         _record("missing", "SN-C", "PASS", None),
     ]
 
-    view = build_manager_view(
+    view = build_stakeholder_view(
         records,
         start_time="2026-09-21T07:00:00Z",
         end_time="2026-09-21T09:00:00Z",
@@ -134,7 +134,7 @@ def test_aware_time_filter_excludes_naive_and_missing_source_times():
 
 def test_row_identities_match_displayed_pass_fail_populations():
     records = _records()
-    view = build_manager_view(records)
+    view = build_stakeholder_view(records)
 
     pareto_ids = {attempt for row in view["pareto"] for attempt in row["attempt_ids"]}
     station_ids = {attempt for row in view["stations"] for attempt in row["attempt_ids"]}
@@ -149,7 +149,7 @@ def test_row_identities_match_displayed_pass_fail_populations():
 
 
 def test_options_include_missing_values_without_fabricating_source_values():
-    view = build_manager_view(_records())
+    view = build_stakeholder_view(_records())
 
     assert {item["value"] for item in view["scope"]["options"]["products"]} == {
         "P1", "P2", "__missing__"
@@ -161,7 +161,7 @@ def test_options_include_missing_values_without_fabricating_source_values():
 
 
 def test_empty_filter_result_returns_zero_summary_and_preserves_options():
-    view = build_manager_view(_records(), product_codes={"NO-MATCH"})
+    view = build_stakeholder_view(_records(), product_codes={"NO-MATCH"})
 
     assert view["summary"]["total_runs"] == 0
     assert view["scope"]["selected_attempt_count"] == 0
@@ -178,4 +178,4 @@ def test_empty_filter_result_returns_zero_summary_and_preserves_options():
 )
 def test_invalid_time_filters_are_rejected(start: str, end: str | None, message: str):
     with pytest.raises(ValueError, match=message):
-        build_manager_view(_records(), start_time=start, end_time=end)
+        build_stakeholder_view(_records(), start_time=start, end_time=end)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .aggregator import build_manager_view, filter_records
+from .aggregator import build_stakeholder_view, filter_records
 from .fingerprints import batch_fingerprint
 
 _METRICS = {
@@ -24,6 +24,7 @@ def compare_jobs(
     target_metric: str | None = None,
     target_percent: float | None = None,
     history_complete: bool = True,
+    allow_cross_owner: bool = False,
 ) -> dict:
     if not current.batch.batch_fingerprint:
         return _unavailable("Current batch fingerprint is unavailable")
@@ -37,7 +38,7 @@ def compare_jobs(
         start_time=start_time,
         end_time=end_time,
     )
-    current_view = build_manager_view(
+    current_view = build_stakeholder_view(
         current_records,
         product_codes=products,
         lot_ids=lot_ids,
@@ -55,7 +56,7 @@ def compare_jobs(
     for candidate in sorted(candidates, key=lambda job: (job.created_at, job.job_id), reverse=True):
         if candidate.job_id == current.job_id:
             continue
-        if candidate.owner_id != current.owner_id:
+        if not allow_cross_owner and candidate.owner_id != current.owner_id:
             rejection_reasons.add("owner")
             continue
         if candidate.created_at >= current.created_at:
@@ -85,7 +86,7 @@ def compare_jobs(
         if current_attempt_ids.intersection(candidate_attempt_ids):
             rejection_reasons.add("overlap")
             continue
-        view = build_manager_view(
+        view = build_stakeholder_view(
             candidate_records,
             product_codes=products,
             lot_ids=lot_ids,

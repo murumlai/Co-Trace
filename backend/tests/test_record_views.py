@@ -128,7 +128,7 @@ class TestGroupUnitsBySerial:
         assert group_units_by_serial([]) == []
 
     def test_latest_records_by_serial_still_one_per_serial(self):
-        """Existing helper must remain unchanged (used by Manager/artifacts)."""
+        """Existing helper must remain unchanged (used by Stakeholders/artifacts)."""
         latest = latest_records_by_serial(self._mixed())
         serials = {r.serial_number for r in latest}
         assert serials == {"SNA", "SNB", "SNC"}

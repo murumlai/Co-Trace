@@ -222,6 +222,15 @@ def _coerce_cached_result(value: Any) -> AnalysisResult:
     )
 
 
+def job_product_codes(job: Job) -> set[str]:
+    """Return normalized uppercase product codes present in a job's batch or records."""
+    codes = {str(p).strip().upper() for p in (job.batch.product_codes or []) if str(p).strip()}
+    for rec in job.records:
+        if rec.product_code:
+            codes.add(str(rec.product_code).strip().upper())
+    return codes
+
+
 class JobRegistry:
     def __init__(self, store: DiskJobStateStore | None = None) -> None:
         self._jobs: dict[str, Job] = {}
@@ -287,6 +296,33 @@ class JobRegistry:
             self._evict_expired()
             jobs = sorted(
                 (job for job in self._jobs.values() if job.owner_id == owner_id),
+                key=lambda job: (job.created_at, job.job_id),
+                reverse=True,
+            )
+            if before is not None:
+                jobs = [job for job in jobs if (job.created_at, job.job_id) < before]
+            page = jobs[:limit]
+            return page, len(jobs) > limit
+
+    def list_accessible(
+        self,
+        owner_id: str,
+        *,
+        allowed_products: tuple[str, ...] | set[str] = (),
+        limit: int,
+        before: tuple[float, str] | None = None,
+    ) -> tuple[list[Job], bool]:
+        """Return own jobs plus (for scoped Stakeholders) cross-user jobs matching authorized products."""
+        product_scope = {str(p).strip().upper() for p in allowed_products if str(p).strip()}
+        if not product_scope:
+            return self.list_owned(owner_id, limit=limit, before=before)
+        with self._lock:
+            self._evict_expired()
+            jobs = sorted(
+                (
+                    job for job in self._jobs.values()
+                    if job.owner_id == owner_id or bool(job_product_codes(job).intersection(product_scope))
+                ),
                 key=lambda job: (job.created_at, job.job_id),
                 reverse=True,
             )

@@ -1,4 +1,4 @@
-import { formatRate } from './managerMetrics.js'
+import { formatRate } from './stakeholderMetrics.js'
 
 const FORMULA_PREFIX = /^[=+\-@]/
 
@@ -22,7 +22,7 @@ export function filterActionsForScope(data, actions = []) {
   ))
 }
 
-export function createManagerReportSnapshot({
+export function createStakeholderReportSnapshot({
   jobId,
   scopeKey,
   data,
@@ -43,7 +43,7 @@ export function createManagerReportSnapshot({
   })
 }
 
-export function buildManagerCsv(data, comparison = null, generatedAt = new Date().toISOString(), actions = [], resourceStates = {}) {
+export function buildStakeholderCsv(data, comparison = null, generatedAt = new Date().toISOString(), actions = [], resourceStates = {}) {
   const summary = data.summary || {}
   const scope = data.scope || {}
   const batch = data.batch || {}
@@ -120,7 +120,7 @@ export function buildManagerCsv(data, comparison = null, generatedAt = new Date(
   return `${lines.join('\r\n')}\r\n`
 }
 
-export function managerReportFilename(jobId, scopeKey = 'all', generatedAt = new Date().toISOString()) {
+export function stakeholderReportFilename(jobId, scopeKey = 'all', generatedAt = new Date().toISOString()) {
   const safe = (value, fallback, limit) => String(value || fallback)
     .replace(/[^A-Za-z0-9.-]+/g, '-')
     .replace(/^-|-$/g, '')

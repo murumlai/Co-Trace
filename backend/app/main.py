@@ -1,4 +1,4 @@
-"""FastAPI app: auth, upload, job status, engineer & manager views, static serving.
+"""FastAPI app: auth, upload, job status, engineer & stakeholders views, static serving.
 
 Phase 7 (SOLID refactor): routes depend on abstract service providers from
 ``dependencies.py`` rather than importing concrete module globals directly.
@@ -22,11 +22,29 @@ from typing import Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import aggregator, comparison
-from .auth import AuthenticatedUser, get_auth, require_admin, require_user
+from .audit_log import get_audit_logger
+from .auth import (
+    AuthenticatedUser,
+    ROLE_ADMIN,
+    ROLE_CURATOR,
+    ROLE_ENGINEER,
+    ROLE_STAKEHOLDER,
+    ROLE_VIEWER,
+    effective_session_ttl,
+    get_auth,
+    get_identity_provider,
+    get_session_store,
+    require_recent_auth,
+    require_roles,
+    require_user,
+)
+from .auth_providers import EntraOidcIdentityProvider
+from .job_registry import job_product_codes
+from .rate_limit import SlidingWindowRateLimiter
 from .config import settings
 from .dependencies import (
     get_analysis_cache,
@@ -86,15 +104,89 @@ app.add_middleware(
 )
 
 
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "").strip() or "unknown"
+
+
+def _audit(
+    request: Request | None,
+    user: AuthenticatedUser | None,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str | None = None,
+    outcome: str = "success",
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    get_audit_logger().record(
+        action=action,
+        outcome=outcome,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_id=user.subject_id if user else "anonymous",
+        actor_login=user.login if user else "anonymous",
+        roles=user.roles if user else (),
+        source_ip=_client_ip(request) if request is not None else "",
+        metadata=metadata,
+    )
+
+
+_rate_limiter = SlidingWindowRateLimiter()
+
+
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    return _rate_limiter
+
+
+def _rate_limit_key(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    user_hdr = (request.headers.get(settings.IIS_USER_HEADER) or "").strip().lower()
+    if user_hdr and settings.AUTH_MODE == "iis_headers":
+        return f"user:{user_hdr}"
+    session_cookie = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    if session_cookie and len((settings.JWT_SECRET or "").encode("utf-8")) >= 32:
+        try:
+            import jwt as _jwt  # noqa: PLC0415
+
+            payload = _jwt.decode(
+                session_cookie,
+                settings.JWT_SECRET,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
+            sub = str(payload.get("sub") or "").strip()
+            if sub:
+                return f"sub:{sub}"
+        except Exception:  # noqa: BLE001 - fall back to IP bucket
+            pass
+    return f"ip:{peer}"
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
-        origin = request.headers.get("origin")
-        allowed_origins = {*settings.CORS_ORIGINS, settings.FRONTEND_URL.rstrip("/")}
-        if (origin and origin not in allowed_origins) or (
-            not origin and request.headers.get("sec-fetch-site") == "cross-site"
-        ):
-            return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
+    if request.url.path.startswith("/api/"):
+        is_mutation = request.method not in {"GET", "HEAD", "OPTIONS"}
+        if is_mutation:
+            origin = request.headers.get("origin")
+            allowed_origins = {*settings.CORS_ORIGINS, settings.FRONTEND_URL.rstrip("/")}
+            if (origin and origin not in allowed_origins) or (
+                not origin and request.headers.get("sec-fetch-site") == "cross-site"
+            ):
+                return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
+        if settings.RATE_LIMIT_ENABLED and request.url.path != "/api/health/live":
+            bucket = "mut" if is_mutation else "read"
+            limit = settings.RATE_LIMIT_MUTATION_MAX_REQUESTS if is_mutation else settings.RATE_LIMIT_MAX_REQUESTS
+            allowed, retry_after = _rate_limiter.allow(
+                f"{bucket}:{_rate_limit_key(request)}",
+                limit=limit,
+                window_s=settings.RATE_LIMIT_WINDOW_S,
+            )
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Please retry shortly."},
+                    headers={"Retry-After": str(retry_after)},
+                )
     started = time.perf_counter()
     if settings.APP_DEBUG:
         log.debug("%s %s started.", request.method, request.url.path)
@@ -121,6 +213,16 @@ async def log_requests(request: Request, call_next):
             response.status_code,
             elapsed_ms,
         )
+    if request.url.path.startswith("/api/") and response.status_code in (401, 403):
+        _audit(
+            request,
+            None,
+            action="auth.denied",
+            resource_type="endpoint",
+            resource_id=request.url.path,
+            outcome="denied",
+            metadata={"method": request.method, "status_code": response.status_code},
+        )
     return response
 
 os.makedirs(settings.WORK_DIR, exist_ok=True)
@@ -132,11 +234,112 @@ os.makedirs(settings.WORK_DIR, exist_ok=True)
 @app.get("/api/auth/github")
 @app.get("/api/auth/github/callback")
 def github_login_unavailable() -> None:
-    raise HTTPException(410, "GitHub sign-in is no longer used. Open the shared workspace.")
+    raise HTTPException(410, "GitHub sign-in is no longer used. Use enterprise SSO.")
+
+
+@app.get("/api/auth/config")
+def auth_config(provider: Any = Depends(get_identity_provider)) -> dict:
+    """Non-secret authentication routing metadata for browser SSO auto-redirect."""
+    is_oidc = settings.AUTH_MODE == "entra_oidc" and isinstance(provider, EntraOidcIdentityProvider)
+    sso_ready = bool(is_oidc and provider.is_configured())
+    return {
+        "auth_mode": settings.AUTH_MODE,
+        "sso_auto_redirect": sso_ready,
+        "sso_login_url": "/api/auth/login" if is_oidc else None,
+    }
+
+
+@app.get("/api/auth/login")
+def oidc_login(
+    return_to: str = Query(default="/"),
+    provider: Any = Depends(get_identity_provider),
+) -> RedirectResponse:
+    if settings.AUTH_MODE != "entra_oidc" or not isinstance(provider, EntraOidcIdentityProvider):
+        raise HTTPException(404, "OIDC login is only enabled when AUTH_MODE=entra_oidc")
+    authorize_url, tx_token = provider.build_login_redirect(return_to=return_to)
+    redirect = RedirectResponse(url=authorize_url, status_code=302)
+    redirect.set_cookie(
+        settings.OIDC_TX_COOKIE_NAME,
+        tx_token,
+        max_age=300,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/api/auth",
+    )
+    return redirect
+
+
+@app.get("/api/auth/callback")
+def oidc_callback(
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    provider: Any = Depends(get_identity_provider),
+) -> RedirectResponse:
+    if settings.AUTH_MODE != "entra_oidc" or not isinstance(provider, EntraOidcIdentityProvider):
+        raise HTTPException(404, "OIDC callback is only enabled when AUTH_MODE=entra_oidc")
+    tx_cookie = request.cookies.get(settings.OIDC_TX_COOKIE_NAME)
+    user, session_token, return_to = provider.handle_callback(
+        code=code,
+        state=state,
+        tx_cookie=tx_cookie,
+    )
+    target = f"{settings.FRONTEND_URL.rstrip('/')}{return_to}" if return_to.startswith("/") else settings.FRONTEND_URL
+    redirect = RedirectResponse(url=target, status_code=302)
+    redirect.delete_cookie(
+        settings.OIDC_TX_COOKIE_NAME,
+        path="/api/auth",
+        secure=settings.COOKIE_SECURE,
+        httponly=True,
+        samesite="lax",
+    )
+    redirect.set_cookie(
+        settings.SESSION_COOKIE_NAME,
+        session_token,
+        max_age=effective_session_ttl(user.roles),
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    log.info("User signed in via Entra OIDC: %s (roles=%s).", user.login, ",".join(user.roles))
+    _audit(
+        request,
+        user,
+        action="auth.login",
+        resource_type="session",
+        resource_id=user.session_id,
+        outcome="success",
+        metadata={"auth_method": "entra_oidc"},
+    )
+    return redirect
 
 
 @app.post("/api/logout")
-def logout(response: Response) -> dict:
+def logout(request: Request, response: Response) -> dict:
+    token = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    actor_id = "anonymous"
+    actor_login = "anonymous"
+    revoked_jti: str | None = None
+    if token and len((settings.JWT_SECRET or "").encode("utf-8")) >= 32:
+        try:
+            import jwt as _jwt  # noqa: PLC0415
+
+            payload = _jwt.decode(
+                token,
+                settings.JWT_SECRET,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
+            actor_id = str(payload.get("sub") or "anonymous")
+            actor_login = str(payload.get("login") or "anonymous")
+            jti = payload.get("jti")
+            if isinstance(jti, str) and jti.strip():
+                revoked_jti = jti.strip()
+                get_session_store().revoke(revoked_jti, exp=payload.get("exp"))
+        except Exception:  # noqa: BLE001 - still clear cookie even on malformed token
+            pass
     response.delete_cookie(
         settings.SESSION_COOKIE_NAME,
         path="/",
@@ -144,23 +347,41 @@ def logout(response: Response) -> dict:
         httponly=True,
         samesite="lax",
     )
+    get_audit_logger().record(
+        action="auth.logout",
+        outcome="success",
+        resource_type="session",
+        resource_id=revoked_jti,
+        actor_id=actor_id,
+        actor_login=actor_login,
+        source_ip=_client_ip(request),
+    )
     return {"ok": True}
 
 
 @app.post("/api/auth/admin/login")
-def admin_login(body: AdminLoginRequest, response: Response) -> dict:
+def admin_login(body: AdminLoginRequest, request: Request, response: Response) -> dict:
     user = get_auth().authenticate_admin(body.username, body.password)
     token = get_auth().create_session_token(user, auth_method="admin_shared")
     response.set_cookie(
         settings.SESSION_COOKIE_NAME,
         token,
-        max_age=settings.SESSION_TTL_S,
+        max_age=effective_session_ttl(user.roles),
         httponly=True,
         secure=settings.COOKIE_SECURE,
         samesite="lax",
         path="/",
     )
     log.info("Admin signed in via local credentials: %s.", user.login)
+    _audit(
+        request,
+        user,
+        action="auth.admin_login",
+        resource_type="session",
+        resource_id=user.session_id,
+        outcome="success",
+        metadata={"auth_method": "admin_shared"},
+    )
     return {
         "ok": True,
         "user": {
@@ -181,10 +402,15 @@ def me(user: AuthenticatedUser = Depends(require_user)) -> dict:
     return {
         "username": user.login,
         "login": user.login,
+        "subject_id": user.subject_id,
         "github_id": user.github_id,
-        "workspace_id": user.github_id,
+        "workspace_id": user.subject_id,
+        "email": user.email,
         "is_admin": user.is_admin,
         "role": "admin" if user.is_admin else "user",
+        "primary_role": user.primary_role,
+        "roles": list(user.roles),
+        "auth_method": user.auth_method,
         "name": user.name,
         "avatar_url": user.avatar_url,
     }
@@ -192,9 +418,46 @@ def me(user: AuthenticatedUser = Depends(require_user)) -> dict:
 
 def _get_owned_job(job_id: str, user: AuthenticatedUser, reg: Any) -> Any:
     job = reg.get(job_id)
-    if job is None or job.owner_id != user.github_id:
+    if job is None or job.owner_id != user.subject_id:
         raise HTTPException(404, "Job not found")
     return job
+
+
+def _get_readable_job(job_id: str, user: AuthenticatedUser, reg: Any) -> tuple[Any, list[Any], bool]:
+    """Return ``(job, visible_records, is_cross_user_scoped)`` enforcing strict isolation.
+
+    Owners see their full job. Stakeholders with configured ``authorized_products``
+    may read cross-user jobs strictly filtered to their authorized product codes.
+    """
+    job = reg.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.owner_id == user.subject_id:
+        return job, job.records, False
+    if user.has_role(ROLE_STAKEHOLDER) and user.authorized_products:
+        allowed = set(user.authorized_products)
+        if job_product_codes(job).intersection(allowed):
+            scoped_records = [
+                rec for rec in job.records
+                if (rec.product_code or "").strip().upper() in allowed
+            ]
+            return job, scoped_records, True
+    raise HTTPException(404, "Job not found")
+
+
+def _delete_cache_key(cache: Any, key: str, user: AuthenticatedUser) -> bool:
+    if user.is_admin:
+        return bool(cache.delete_entry(key, actor_id=user.subject_id, actor_is_admin=True))
+    if user.has_role(ROLE_CURATOR):
+        return bool(
+            cache.delete_entry(
+                key,
+                actor_id=user.subject_id,
+                actor_is_admin=False,
+                actor_is_curator=True,
+            )
+        )
+    return bool(cache.delete_entry(key, actor_id=user.subject_id, actor_is_admin=False))
 
 
 # --------------------------------------------------------------------------
@@ -211,11 +474,12 @@ def _safe_join(base: str, rel: str) -> str:
 
 @app.post("/api/upload")
 async def upload(
+    request: Request,
     background: BackgroundTasks,
     files: list[UploadFile] = File(...),
     paths: list[str] = Form(default=[]),
     force_refresh: bool = Form(default=False),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     orch: Any = Depends(get_orchestrator),
 ) -> dict:
@@ -241,9 +505,9 @@ async def upload(
     job = reg.create(
         job_id,
         workdir,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
-        owner_role="admin" if user.is_admin else "user",
+        owner_role=user.primary_role,
         force_refresh=force_refresh,
         batch=BatchMetadata(
             display_name=_batch_display_name(paths, files, job_id),
@@ -253,6 +517,14 @@ async def upload(
     )
     background.add_task(orch.run_job, job_id)
     log.info("Upload queued for processing (job %s).", job_id[:8])
+    _audit(
+        request,
+        user,
+        action="job.upload",
+        resource_type="job",
+        resource_id=job_id,
+        metadata={"file_count": saved.file_count, "zip_count": saved.zip_count, "force_refresh": force_refresh},
+    )
     return {"job_id": job_id}
 
 
@@ -268,9 +540,12 @@ def _batch_display_name(paths: list[str], files: list[UploadFile], job_id: str) 
 
 
 @app.get("/api/jobs/{job_id}/status")
-def job_status(job_id: str, user: AuthenticatedUser = Depends(require_user),
-               reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
+def job_status(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    job, _records, _scoped = _get_readable_job(job_id, user, reg)
     return job.to_status().model_dump()
 
 
@@ -296,14 +571,23 @@ def _decode_job_cursor(cursor: str | None) -> tuple[float, str] | None:
 def list_jobs(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> JobListResponse:
-    jobs, has_more = reg.list_owned(
-        user.github_id,
-        limit=limit,
-        before=_decode_job_cursor(cursor),
-    )
+    before = _decode_job_cursor(cursor)
+    if user.has_role(ROLE_STAKEHOLDER) and user.authorized_products and hasattr(reg, "list_accessible"):
+        jobs, has_more = reg.list_accessible(
+            user.subject_id,
+            allowed_products=user.authorized_products,
+            limit=limit,
+            before=before,
+        )
+    else:
+        jobs, has_more = reg.list_owned(
+            user.subject_id,
+            limit=limit,
+            before=before,
+        )
     items = [
         JobSummary(
             job_id=job.job_id,
@@ -324,13 +608,18 @@ def list_jobs(
 
 
 @app.post("/api/jobs/{job_id}/stop")
-def stop_job(job_id: str, user: AuthenticatedUser = Depends(require_user),
-             reg: Any = Depends(get_registry)) -> dict:
+def stop_job(
+    job_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
     _get_owned_job(job_id, user, reg)
     job = reg.request_cancel(job_id)
     if job is None:
         raise HTTPException(404, "Job not found")
     log.info("Stop requested for job %s.", job_id[:8])
+    _audit(request, user, action="job.stop", resource_type="job", resource_id=job_id)
     return job.to_status().model_dump()
 
 
@@ -338,32 +627,52 @@ def stop_job(job_id: str, user: AuthenticatedUser = Depends(require_user),
 # Engineer view
 # --------------------------------------------------------------------------
 @app.get("/api/jobs/{job_id}/units")
-def units(job_id: str, user: AuthenticatedUser = Depends(require_user),
-          reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    groups = group_units_by_serial(job.records)
+def units(
+    job_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    _job, records, scoped = _get_readable_job(job_id, user, reg)
+    _audit(
+        request,
+        user,
+        action="job.view",
+        resource_type="job",
+        resource_id=job_id,
+        metadata={"view": "units", "cross_user_scoped": scoped, "run_count": len(records)},
+    )
+    groups = group_units_by_serial(records)
     classification_counts = {"first_pass": 0, "retry_pass": 0, "fail": 0, "unknown": 0}
     for g in groups:
         classification_counts[g.classification] += 1
     return {
         "units": [g.model_dump() for g in groups],
-        "run_count": len(job.records),
+        "run_count": len(records),
         "unique_serial_count": len(groups),
         "classification_counts": classification_counts,
     }
 
 
 @app.get("/api/jobs/{job_id}/clusters")
-def clusters(job_id: str, user: AuthenticatedUser = Depends(require_user),
-             reg: Any = Depends(get_registry)) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    return {"clusters": aggregator.compute_failure_clusters(job.records)}
+def clusters(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> dict:
+    _job, records, _scoped = _get_readable_job(job_id, user, reg)
+    return {"clusters": aggregator.compute_failure_clusters(records)}
 
 
 @app.get("/api/jobs/{job_id}/debug-packet", response_class=PlainTextResponse)
-def debug_packet(job_id: str, unit_id: str | None = None, signature: str | None = None,
-                 user: AuthenticatedUser = Depends(require_user),
-                 reg: Any = Depends(get_registry)) -> PlainTextResponse:
+def debug_packet(
+    job_id: str,
+    request: Request,
+    unit_id: str | None = None,
+    signature: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+) -> PlainTextResponse:
     job = _get_owned_job(job_id, user, reg)
     try:
         content = build_debug_packet(job.records, unit_id=unit_id, signature=signature)
@@ -371,6 +680,14 @@ def debug_packet(job_id: str, unit_id: str | None = None, signature: str | None 
         raise HTTPException(400, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    _audit(
+        request,
+        user,
+        action="job.debug_packet.export",
+        resource_type="job",
+        resource_id=job_id,
+        metadata={"unit_id": unit_id, "signature": signature},
+    )
     return PlainTextResponse(
         content,
         media_type="text/markdown",
@@ -379,19 +696,26 @@ def debug_packet(job_id: str, unit_id: str | None = None, signature: str | None 
 
 
 @app.get("/api/jobs/{job_id}/feedback")
-def list_feedback(job_id: str, user: AuthenticatedUser = Depends(require_user),
-                  reg: Any = Depends(get_registry),
-                  store: Any = Depends(get_feedback_store)) -> dict:
+def list_feedback(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    store: Any = Depends(get_feedback_store),
+) -> dict:
     _get_owned_job(job_id, user, reg)
-    entries = store.list_for_job(job_id, user.github_id)
+    entries = store.list_for_job(job_id, user.subject_id)
     return {"entries": [entry.model_dump() for entry in entries]}
 
 
 @app.post("/api/jobs/{job_id}/feedback")
-def create_feedback(req: FeedbackCreateRequest, job_id: str,
-                    user: AuthenticatedUser = Depends(require_user),
-                    reg: Any = Depends(get_registry),
-                    store: Any = Depends(get_feedback_store)) -> dict:
+def create_feedback(
+    req: FeedbackCreateRequest,
+    job_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    store: Any = Depends(get_feedback_store),
+) -> dict:
     job = _get_owned_job(job_id, user, reg)
     record = next((item for item in job.records if item.unit_id == req.unit_id), None)
     if record is None or record.result != "FAIL":
@@ -399,7 +723,7 @@ def create_feedback(req: FeedbackCreateRequest, job_id: str,
     entry = FeedbackEntry(
         feedback_id=uuid.uuid4().hex,
         job_id=job_id,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
         unit_id=record.unit_id,
         signature=record.signature,
@@ -416,19 +740,27 @@ def create_feedback(req: FeedbackCreateRequest, job_id: str,
         expires_at=job.created_at + settings.JOB_TTL_S,
     )
     store.add(entry)
+    _audit(
+        request,
+        user,
+        action="feedback.create",
+        resource_type="feedback",
+        resource_id=entry.feedback_id,
+        metadata={"job_id": job_id, "unit_id": record.unit_id, "feedback_action": req.action},
+    )
     return entry.model_dump()
 
 
 @app.get("/api/jobs/{job_id}/actions")
 def list_investigation_actions(
     job_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
     _get_owned_job(job_id, user, reg)
     try:
-        entries = store.list_for_job(job_id, user.github_id)
+        entries = store.list_for_job(job_id, user.subject_id)
     except ActionStoreUnavailable as exc:
         raise _action_store_unavailable() from exc
     return {"entries": [entry.model_dump() for entry in entries]}
@@ -438,7 +770,8 @@ def list_investigation_actions(
 def create_investigation_action(
     request: InvestigationActionCreateRequest,
     job_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    http_request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
@@ -462,7 +795,7 @@ def create_investigation_action(
     representative = matching[0]
     event = InvestigationActionEvent(
         version=1,
-        actor_id=user.github_id,
+        actor_id=user.subject_id,
         actor_login=user.login,
         changed_at=now,
         status=request.status,
@@ -472,7 +805,7 @@ def create_investigation_action(
     entry = InvestigationActionEntry(
         action_id=uuid.uuid4().hex,
         job_id=job_id,
-        owner_id=user.github_id,
+        owner_id=user.subject_id,
         owner_login=user.login,
         unit_id=request.unit_id,
         signature=request.signature,
@@ -487,9 +820,18 @@ def create_investigation_action(
         history=[event],
     )
     try:
-        return store.create(entry).model_dump()
+        created = store.create(entry)
     except ActionStoreUnavailable as exc:
         raise _action_store_unavailable() from exc
+    _audit(
+        http_request,
+        user,
+        action="action.create",
+        resource_type="investigation_action",
+        resource_id=created.action_id,
+        metadata={"job_id": job_id, "status": created.status},
+    )
+    return created.model_dump()
 
 
 @app.patch("/api/jobs/{job_id}/actions/{action_id}")
@@ -497,7 +839,8 @@ def update_investigation_action(
     request: InvestigationActionUpdateRequest,
     job_id: str,
     action_id: str,
-    user: AuthenticatedUser = Depends(require_user),
+    http_request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
     store: Any = Depends(get_investigation_action_store),
 ) -> dict:
@@ -511,9 +854,9 @@ def update_investigation_action(
         updated = store.update(
             action_id,
             job_id,
-            user.github_id,
+            user.subject_id,
             request.expected_version,
-            actor_id=user.github_id,
+            actor_id=user.subject_id,
             actor_login=user.login,
             assignee=assignee,
             next_action=next_action,
@@ -526,6 +869,14 @@ def update_investigation_action(
         raise HTTPException(409, {"message": str(exc), "current": exc.current.model_dump()}) from exc
     except ActionStoreUnavailable as exc:
         raise _action_store_unavailable() from exc
+    _audit(
+        http_request,
+        user,
+        action="action.update",
+        resource_type="investigation_action",
+        resource_id=action_id,
+        metadata={"job_id": job_id, "version": updated.version, "status": updated.status},
+    )
     return updated.model_dump()
 
 
@@ -537,20 +888,37 @@ def _action_store_unavailable() -> HTTPException:
 
 
 @app.post("/api/jobs/{job_id}/units/{unit_id}/reanalyze")
-def reanalyze(job_id: str, unit_id: str, user: AuthenticatedUser = Depends(require_user),
-              reg: Any = Depends(get_registry),
-              analyzer_svc: Any = Depends(get_analyzer_service)) -> dict:
+def reanalyze(
+    job_id: str,
+    unit_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    analyzer_svc: Any = Depends(get_analyzer_service),
+) -> dict:
     job = _get_owned_job(job_id, user, reg)
     rec = analyzer_svc.reanalyze_unit(job, unit_id)
     if rec is None:
         raise HTTPException(404, "Unit not found")
+    _audit(
+        request,
+        user,
+        action="job.reanalyze",
+        resource_type="unit",
+        resource_id=unit_id,
+        metadata={"job_id": job_id},
+    )
     return rec.model_dump()
 
 
 @app.delete("/api/jobs/{job_id}/cache")
-def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_admin),
-                    reg: Any = Depends(get_registry),
-                    cache: Any = Depends(get_analysis_cache)) -> dict:
+def clear_job_cache(
+    job_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    reg: Any = Depends(get_registry),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
     """Delete only the analysis cache entries used by this job's records.
 
     Cross-upload cache entries not referenced by the currently loaded job are
@@ -560,35 +928,47 @@ def clear_job_cache(job_id: str, user: AuthenticatedUser = Depends(require_admin
     keys = {rec.analysis_cache_key for rec in job.records if rec.analysis_cache_key}
     deleted = 0
     for key in keys:
-        if cache.delete_entry(key, actor_id=user.github_id, actor_is_admin=user.is_admin):
+        if _delete_cache_key(cache, key, user):
             deleted += 1
         rec_matches = [rec for rec in job.records if rec.analysis_cache_key == key]
         for rec in rec_matches:
             rec.analysis_cache_key = None
     log.info("Cleared %s analysis cache entr%s for job %s.", deleted,
              "y" if deleted == 1 else "ies", job_id[:8])
+    _audit(
+        request,
+        user,
+        action="cache.job_clear",
+        resource_type="job_cache",
+        resource_id=job_id,
+        metadata={"deleted": deleted},
+    )
     return {"job_id": job_id, "deleted": deleted}
 
 
 # --------------------------------------------------------------------------
-# Manager view
+# Stakeholders view
 # --------------------------------------------------------------------------
-@app.get("/api/jobs/{job_id}/manager")
-def manager(
+@app.get("/api/jobs/{job_id}/stakeholders")
+def stakeholders(
     job_id: str,
+    request: Request,
     product: list[str] = Query(default=[]),
     lot: list[str] = Query(default=[]),
     station: list[str] = Query(default=[]),
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
-    job = _get_owned_job(job_id, user, reg)
+    job, records, is_cross_user = _get_readable_job(job_id, user, reg)
+    requested_products = set(product)
+    if is_cross_user and not requested_products:
+        requested_products = set(user.authorized_products)
     try:
-        view = aggregator.build_manager_view(
-            job.records,
-            product_codes=set(product),
+        view = aggregator.build_stakeholder_view(
+            records,
+            product_codes=requested_products,
             lot_ids=set(lot),
             station_keys=set(station),
             start_time=start_time,
@@ -596,12 +976,20 @@ def manager(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    _audit(
+        request,
+        user,
+        action="job.view",
+        resource_type="job",
+        resource_id=job_id,
+        metadata={"view": "stakeholders", "cross_user_scoped": is_cross_user},
+    )
     view["batch"] = job.batch.model_dump()
     return view
 
 
 @app.get("/api/jobs/{job_id}/comparison")
-def manager_comparison(
+def stakeholder_comparison(
     job_id: str,
     product: list[str] = Query(default=[]),
     lot: list[str] = Query(default=[]),
@@ -610,15 +998,30 @@ def manager_comparison(
     end_time: str | None = Query(default=None),
     target_metric: str | None = Query(default=None),
     target_percent: float | None = Query(default=None, ge=0, le=100),
-    user: AuthenticatedUser = Depends(require_user),
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_ADMIN)),
     reg: Any = Depends(get_registry),
 ) -> dict:
-    job = _get_owned_job(job_id, user, reg)
-    candidates, next_cursor = reg.list_owned(user.github_id, limit=10000)
+    job, _records, is_cross_user = _get_readable_job(job_id, user, reg)
+    allow_cross_owner = bool(user.has_role(ROLE_STAKEHOLDER) and user.authorized_products)
+    if allow_cross_owner and hasattr(reg, "list_accessible"):
+        candidates, next_cursor = reg.list_accessible(
+            user.subject_id,
+            allowed_products=user.authorized_products,
+            limit=10000,
+        )
+    else:
+        candidates, next_cursor = reg.list_owned(user.subject_id, limit=10000)
+    requested_products = set(product)
+    if is_cross_user:
+        allowed = set(user.authorized_products)
+        if not requested_products:
+            requested_products = allowed
+        elif not {p.strip().upper() for p in requested_products}.issubset(allowed):
+            requested_products = {p for p in requested_products if p.strip().upper() in allowed} or {"__UNAUTHORIZED__"}
     return comparison.compare_jobs(
         job,
         candidates,
-        product_codes=set(product),
+        product_codes=requested_products,
         lot_ids=set(lot),
         station_keys=set(station),
         start_time=start_time,
@@ -626,27 +1029,46 @@ def manager_comparison(
         target_metric=target_metric,
         target_percent=target_percent,
         history_complete=next_cursor is None,
+        allow_cross_owner=allow_cross_owner,
     )
 
 
 @app.post("/api/logs/frontend")
-async def frontend_log(body: FrontendLogRequest) -> dict:
+async def frontend_log(
+    body: FrontendLogRequest,
+    user: AuthenticatedUser = Depends(require_user),  # noqa: ARG001
+) -> dict:
     write_frontend_log(body.level, body.message, body.context)
     return {"ok": True}
 
 
 @app.get("/api/cache/analysis")
-def list_analysis_cache(user: AuthenticatedUser = Depends(require_user),
-                        cache: Any = Depends(get_analysis_cache)) -> dict:
+def list_analysis_cache(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_ENGINEER, ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
     return {"entries": cache.list_entries(actor_is_admin=user.is_admin)}
 
 
 @app.delete("/api/cache/analysis/{cache_key}")
-def clear_analysis_cache(cache_key: str, user: AuthenticatedUser = Depends(require_admin),
-                         cache: Any = Depends(get_analysis_cache)) -> dict:
+def clear_analysis_cache(
+    cache_key: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_CURATOR, ROLE_ADMIN)),
+    cache: Any = Depends(get_analysis_cache),
+) -> dict:
+    deleted = _delete_cache_key(cache, cache_key, user)
+    _audit(
+        request,
+        user,
+        action="cache.entry_delete",
+        resource_type="analysis_cache",
+        resource_id=cache_key,
+        metadata={"deleted": deleted},
+    )
     return {
         "cache_key": cache_key,
-        "deleted": cache.delete_entry(cache_key, actor_id=user.github_id, actor_is_admin=user.is_admin),
+        "deleted": deleted,
     }
 
 
@@ -708,15 +1130,19 @@ def _uploaded_document_state(filename: str, store: Any) -> dict:
 
 
 @app.get("/api/knowledge")
-def knowledge_status(user: str = Depends(require_user),  # noqa: ARG001
-                     store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_status(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     return _knowledge_status(store)
 
 
 @app.get("/api/knowledge/upload/check")
-def knowledge_upload_check(filename: str,
-                           user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                           store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_upload_check(
+    filename: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in _ALLOWED_DOC_EXTS:
         raise HTTPException(400, f"Unsupported document type: {ext or 'unknown'} (PDF/DOCX/XLSX only)")
@@ -724,8 +1150,10 @@ def knowledge_upload_check(filename: str,
 
 
 @app.get("/api/knowledge/scan")
-def knowledge_scan(user: str = Depends(require_user),  # noqa: ARG001
-                   store: Any = Depends(get_knowledge_store)) -> dict:  # noqa: ARG001
+def knowledge_scan(
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),  # noqa: ARG001
+) -> dict:
     docs = parsing.scan_source_documents()
     return {
         "documents": [
@@ -744,9 +1172,11 @@ def knowledge_scan(user: str = Depends(require_user),  # noqa: ARG001
 
 
 @app.get("/api/knowledge/sections")
-def knowledge_sections(product: str | None = None,
-                       user: str = Depends(require_user),  # noqa: ARG001
-                       store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_sections(
+    product: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     sections = store.iter_sections()
     if product:
         sections = [s for s in sections if (s.product_code or "UNKNOWN") == product]
@@ -754,9 +1184,11 @@ def knowledge_sections(product: str | None = None,
 
 
 @app.get("/api/knowledge/sections/{section_id}")
-def knowledge_section(section_id: str,
-                      user: str = Depends(require_user),  # noqa: ARG001
-                      store: Any = Depends(get_knowledge_store)) -> dict:
+def knowledge_section(
+    section_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_knowledge_store),
+) -> dict:
     for section in store.iter_sections():
         if section.section_id == section_id:
             return section.model_dump()
@@ -764,9 +1196,12 @@ def knowledge_section(section_id: str,
 
 
 @app.get("/api/knowledge/playbooks")
-def list_playbooks(product: str | None = None, status: str | None = None,
-                   user: AuthenticatedUser = Depends(require_user),  # noqa: ARG001
-                   store: Any = Depends(get_playbook_store)) -> dict:
+def list_playbooks(
+    product: str | None = None,
+    status: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     return {"entries": [
         entry.model_dump()
         for entry in store.list_entries(product_code=product, review_status=status)
@@ -774,37 +1209,73 @@ def list_playbooks(product: str | None = None, status: str | None = None,
 
 
 @app.post("/api/knowledge/playbooks")
-def create_playbook(req: PlaybookCreateRequest,
-                    user: AuthenticatedUser = Depends(require_admin),
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def create_playbook(
+    req: PlaybookCreateRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.create(uuid.uuid4().hex, req, owner=user.login)
-    return entry.model_dump()
+    dumped = entry.model_dump()
+    _audit(
+        request,
+        user,
+        action="playbook.create",
+        resource_type="playbook",
+        resource_id=str(dumped.get("playbook_id") or ""),
+        metadata={"product_code": req.product_code, "review_status": req.review_status},
+    )
+    return dumped
 
 
 @app.patch("/api/knowledge/playbooks/{playbook_id}")
-def update_playbook(playbook_id: str, req: PlaybookUpdateRequest,
-                    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def update_playbook(
+    playbook_id: str,
+    req: PlaybookUpdateRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.update(playbook_id, req)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
+    _audit(
+        request,
+        user,
+        action="playbook.update",
+        resource_type="playbook",
+        resource_id=playbook_id,
+    )
     return entry.model_dump()
 
 
 @app.delete("/api/knowledge/playbooks/{playbook_id}")
-def retire_playbook(playbook_id: str,
-                    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                    store: Any = Depends(get_playbook_store)) -> dict:
+def retire_playbook(
+    playbook_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_playbook_store),
+) -> dict:
     entry = store.retire(playbook_id)
     if entry is None:
         raise HTTPException(404, "Playbook not found")
+    _audit(
+        request,
+        user,
+        action="playbook.retire",
+        resource_type="playbook",
+        resource_id=playbook_id,
+    )
     return entry.model_dump()
 
 
 @app.get("/api/knowledge/acronyms")
-def list_acronyms(product: str | None = None, status: str | None = None,
-                  user: str = Depends(require_user),  # noqa: ARG001
-                  store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def list_acronyms(
+    product: str | None = None,
+    status: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     entries = store.list_entries(product_code=product, status=status)
     return {
         "enabled": settings.PRODUCT_ACRONYM_GLOSSARY_ENABLED,
@@ -814,9 +1285,12 @@ def list_acronyms(product: str | None = None, status: str | None = None,
 
 
 @app.post("/api/knowledge/acronyms")
-def upsert_acronym(req: AcronymUpsertRequest,
-                   user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                   store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def upsert_acronym(
+    req: AcronymUpsertRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     acronym = (req.acronym or "").strip()
     if not acronym:
         raise HTTPException(400, "acronym is required")
@@ -831,25 +1305,46 @@ def upsert_acronym(req: AcronymUpsertRequest,
         source="manual",
     )
     log.info("Acronym glossary upsert: %s (%s) -> %s.", entry.acronym, entry.product_code or "global", entry.status)
+    _audit(
+        request,
+        user,
+        action="acronym.upsert",
+        resource_type="acronym",
+        resource_id=entry.acronym,
+        metadata={"product_code": entry.product_code, "status": entry.status},
+    )
     return entry.model_dump()
 
 
 @app.delete("/api/knowledge/acronyms")
-def delete_acronym(acronym: str, product: str | None = None,
-                   user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                   store: Any = Depends(get_acronym_glossary_store)) -> dict:
+def delete_acronym(
+    acronym: str,
+    request: Request,
+    product: str | None = None,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    store: Any = Depends(get_acronym_glossary_store),
+) -> dict:
     if not store.delete_entry(acronym, product):
         raise HTTPException(404, "Acronym not found")
     log.info("Deleted acronym glossary entry %s (%s).", acronym.upper(), product or "global")
+    _audit(
+        request,
+        user,
+        action="acronym.delete",
+        resource_type="acronym",
+        resource_id=acronym.upper(),
+        metadata={"product_code": product},
+    )
     return {"deleted": acronym.upper(), "product_code": product}
 
 
 @app.post("/api/knowledge/upload")
 async def knowledge_upload(
+    request: Request,
     background: BackgroundTasks,
     file: UploadFile = File(...),
     duplicate_policy: str = Form("error"),
-    user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
     ingestion: Any = Depends(get_knowledge_ingestion),
     retriever: Any = Depends(get_knowledge_retriever),
     store: Any = Depends(get_knowledge_store),
@@ -903,6 +1398,14 @@ async def knowledge_upload(
     log.info("Product doc uploaded: %s (%s bytes).", os.path.basename(dest), size)
     job = _create_knowledge_job("upload", os.path.basename(dest))
     background.add_task(_run_uploaded_document_knowledge_job, job["job_id"], ingestion, retriever, dest)
+    _audit(
+        request,
+        user,
+        action="knowledge.upload",
+        resource_type="knowledge_document",
+        resource_id=os.path.basename(dest),
+        metadata={"size_bytes": size, "duplicate_policy": policy},
+    )
     return {
         "filename": os.path.basename(dest),
         "job_id": job["job_id"],
@@ -912,7 +1415,10 @@ async def knowledge_upload(
 
 
 @app.get("/api/knowledge/jobs/{job_id}")
-def knowledge_job(job_id: str, user: str = Depends(require_user)) -> dict:  # noqa: ARG001
+def knowledge_job(
+    job_id: str,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_VIEWER, ROLE_ENGINEER, ROLE_STAKEHOLDER, ROLE_CURATOR, ROLE_ADMIN)),  # noqa: ARG001
+) -> dict:
     job = _knowledge_job_snapshot(job_id)
     if job is None:
         raise HTTPException(404, "Knowledge job not found")
@@ -920,17 +1426,25 @@ def knowledge_job(job_id: str, user: str = Depends(require_user)) -> dict:  # no
 
 
 @app.post("/api/knowledge/rebuild")
-def knowledge_rebuild(user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                      ingestion: Any = Depends(get_knowledge_ingestion),
-                      retriever: Any = Depends(get_knowledge_retriever)) -> dict:
-    return {"manifest": _rebuild_knowledge(ingestion, retriever)}
+def knowledge_rebuild(
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    ingestion: Any = Depends(get_knowledge_ingestion),
+    retriever: Any = Depends(get_knowledge_retriever),
+) -> dict:
+    manifest = _rebuild_knowledge(ingestion, retriever)
+    _audit(request, user, action="knowledge.rebuild", resource_type="knowledge_pack", resource_id="pack")
+    return {"manifest": manifest}
 
 
 @app.delete("/api/knowledge/documents/{doc_id}")
-def knowledge_delete_document(doc_id: str,
-                              user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                              ingestion: Any = Depends(get_knowledge_ingestion),
-                              retriever: Any = Depends(get_knowledge_retriever)) -> dict:
+def knowledge_delete_document(
+    doc_id: str,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_roles(ROLE_CURATOR, ROLE_ADMIN)),
+    ingestion: Any = Depends(get_knowledge_ingestion),
+    retriever: Any = Depends(get_knowledge_retriever),
+) -> dict:
     search_dirs = [*settings.PRODUCT_KNOWLEDGE_SOURCE_DIRS, settings.PRODUCT_KNOWLEDGE_DOCS_DIR]
     allowed_roots = [
         os.path.normcase(os.path.abspath(root))
@@ -956,6 +1470,14 @@ def knowledge_delete_document(doc_id: str,
         raise HTTPException(404, "Document not found in the product-knowledge sources.")
     retriever.invalidate()
     log.info("Removed product doc %s (%s) from knowledge pack.", doc_id, removed_filename or doc_id)
+    _audit(
+        request,
+        user,
+        action="knowledge.document_delete",
+        resource_type="knowledge_document",
+        resource_id=doc_id,
+        metadata={"filename": removed_filename},
+    )
     return {
         "deleted": removed_filename or doc_id,
         "manifest": manifest.model_dump() if manifest else None,
@@ -963,12 +1485,16 @@ def knowledge_delete_document(doc_id: str,
 
 
 @app.delete("/api/knowledge")
-def knowledge_delete_pack(user: AuthenticatedUser = Depends(require_admin),  # noqa: ARG001
-                          store: Any = Depends(get_knowledge_store),
-                          retriever: Any = Depends(get_knowledge_retriever)) -> dict:
+def knowledge_delete_pack(
+    request: Request,
+    user: AuthenticatedUser = Depends(require_recent_auth(ROLE_ADMIN)),
+    store: Any = Depends(get_knowledge_store),
+    retriever: Any = Depends(get_knowledge_retriever),
+) -> dict:
     store.delete_pack()
     retriever.invalidate()
     log.info("Deleted the entire product-knowledge pack.")
+    _audit(request, user, action="knowledge.pack_delete", resource_type="knowledge_pack", resource_id="pack")
     return {"ok": True}
 
 
@@ -1075,8 +1601,13 @@ def _run_uploaded_document_knowledge_job(
     )
 
 
+@app.get("/api/health/live")
+def health_live() -> dict:
+    return {"status": "ok"}
+
+
 @app.get("/api/health")
-def health() -> dict:
+def health(user: AuthenticatedUser = Depends(require_user)) -> dict:  # noqa: ARG001
     from . import copilot_client  # noqa: PLC0415
 
     return {

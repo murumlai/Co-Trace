@@ -12,15 +12,16 @@ import {
   YAxis,
 } from 'recharts'
 import { api } from '../api'
+import { useAuth } from '../auth'
 import { Badge, Button, Card, IconWell, MetricCard } from '../components/ui'
-import { additionalAttemptMetric, firstObservedPassMetric, formatRate, latestObservedYieldMetric } from '../managerMetrics'
+import { additionalAttemptMetric, firstObservedPassMetric, formatRate, latestObservedYieldMetric } from '../stakeholderMetrics'
 import {
-  buildManagerCsv,
-  createManagerReportSnapshot,
+  buildStakeholderCsv,
+  createStakeholderReportSnapshot,
   filterActionsForScope,
-  managerReportFilename,
-} from '../managerReport'
-import { DEFAULT_MANAGER_SCOPE } from '../workspaceState'
+  stakeholderReportFilename,
+} from '../stakeholderReport'
+import { DEFAULT_STAKEHOLDER_SCOPE } from '../workspaceState'
 
 const AXIS = { fill: 'rgb(var(--color-muted))', fontSize: 12, fontFamily: 'DM Sans' }
 const GRID = 'rgb(var(--color-grid))'
@@ -50,7 +51,8 @@ function ChartCard({ title, subtitle, children }) {
   )
 }
 
-export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SCOPE, onScopeChange }) {
+export default function Stakeholders({ jobId, onDrillDown, scope = DEFAULT_STAKEHOLDER_SCOPE, onScopeChange }) {
+  const { canMutateEngineer = true, canViewComparison = true } = useAuth() || {}
   const activeJob = useRef(jobId)
   activeJob.current = jobId
   const [liveData, setData] = useState(null)
@@ -72,13 +74,13 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
 
   useEffect(() => {
     const openPrintDetails = () => {
-      document.querySelectorAll('.manager-print-details:not([open])').forEach((details) => {
+      document.querySelectorAll('.stakeholder-print-details:not([open])').forEach((details) => {
         details.dataset.openedForPrint = 'true'
         details.open = true
       })
     }
     const restorePrintDetails = () => {
-      document.querySelectorAll('.manager-print-details[data-opened-for-print="true"]').forEach((details) => {
+      document.querySelectorAll('.stakeholder-print-details[data-opened-for-print="true"]').forEach((details) => {
         details.open = false
         delete details.dataset.openedForPrint
       })
@@ -115,7 +117,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
     let active = true
     setLoading(true)
     setError('')
-    api.manager(jobId, scope).then(
+    api.stakeholders(jobId, scope).then(
       (nextData) => {
         if (active) {
           setData(nextData)
@@ -134,7 +136,11 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
   }, [jobId, reload, scopeKey])
 
   useEffect(() => {
-    if (!jobId) return undefined
+    if (!jobId || !canViewComparison) {
+      setComparison(null)
+      setComparisonLoading(false)
+      return undefined
+    }
     let active = true
     setComparisonLoading(true)
     setComparisonError('')
@@ -154,7 +160,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
     return () => {
       active = false
     }
-  }, [comparisonKey, jobId])
+  }, [canViewComparison, comparisonKey, jobId])
 
   useEffect(() => {
     if (!jobId) return undefined
@@ -190,7 +196,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
         <IconWell className="h-16 w-16 mx-auto mb-6">
           <span className="font-display text-xl font-bold text-danger">!</span>
         </IconWell>
-        <h2 className="font-display text-2xl font-bold text-ink">Manager metrics unavailable</h2>
+        <h2 className="font-display text-2xl font-bold text-ink">Stakeholders metrics unavailable</h2>
         <p role="alert" className="mt-2 text-muted">{error}</p>
         <button
           type="button"
@@ -241,7 +247,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
     scope.startTime,
     scope.endTime,
   ].filter(Boolean).join('-') || 'all'
-  const captureSnapshot = () => createManagerReportSnapshot({
+  const captureSnapshot = () => createStakeholderReportSnapshot({
     jobId,
     scopeKey,
     data: liveData,
@@ -259,7 +265,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
   const exportCsv = () => {
     if (!exportReady) return
     const snapshot = captureSnapshot()
-    const csv = buildManagerCsv(
+    const csv = buildStakeholderCsv(
       snapshot.data,
       snapshot.comparison,
       snapshot.generatedAt,
@@ -269,7 +275,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
     const link = document.createElement('a')
     link.href = url
-    link.download = managerReportFilename(jobId, scopeFileKey, snapshot.generatedAt)
+    link.download = stakeholderReportFilename(jobId, scopeFileKey, snapshot.generatedAt)
     link.click()
     URL.revokeObjectURL(url)
   }
@@ -306,7 +312,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="font-display text-3xl font-extrabold tracking-tight text-ink">
-            {batch.display_name || 'Manager view'}
+            {batch.display_name || 'Stakeholders view'}
           </h1>
           <p className="mt-1 text-sm text-muted">
             Latest unit outcomes and attempt-level results for this uploaded batch.
@@ -589,7 +595,7 @@ export default function Manager({ jobId, onDrillDown, scope = DEFAULT_MANAGER_SC
         error={printSnapshot ? (printSnapshot.resourceStates.actions === 'unavailable' ? 'Not available in this snapshot' : '') : actionsError}
         busy={actionBusy}
         onRetry={() => setActionsReload((value) => value + 1)}
-        onStatusChange={updateActionStatus}
+        onStatusChange={canMutateEngineer ? updateActionStatus : undefined}
         onOpen={(entry) => onDrillDown({
           attempt_id: entry.unit_id || null,
           signature: entry.signature || null,
@@ -622,7 +628,7 @@ function ComparisonPanel({ comparison, loading, error, targetMetric, targetPerce
         ? `Baseline: ${comparison.baseline.display_name}`
         : comparison?.reason || 'Unavailable'
   return (
-    <details className="manager-print-details group print-avoid-break mt-6 border-y border-border bg-surface/50">
+    <details className="stakeholder-print-details group print-avoid-break mt-6 border-y border-border bg-surface/50">
       <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 py-3 focus-ring">
         <span id="comparison-heading" className="font-display text-sm font-bold text-ink">Qualified comparison</span>
         <span className={`text-xs ${error ? 'text-danger' : 'text-muted'}`}>{status}</span>
@@ -696,7 +702,7 @@ function ComparisonMetric({ label, metric }) {
 function ActionQueue({ entries, error, busy, onRetry, onStatusChange, onOpen }) {
   const active = entries.filter((entry) => entry.status !== 'resolved')
   return (
-    <details className="manager-print-details group print-avoid-break border-b border-border">
+    <details className="stakeholder-print-details group print-avoid-break border-b border-border">
       <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 py-3 focus-ring">
         <span id="action-queue-heading" className="font-display text-sm font-bold text-ink">Investigation actions</span>
         <Badge tone={error || active.length ? 'warn' : 'pass'}>{error ? 'Unavailable' : `${active.length} active`}</Badge>
@@ -715,7 +721,7 @@ function ActionQueue({ entries, error, busy, onRetry, onStatusChange, onOpen }) 
                 <td className="px-3 py-2"><button type="button" onClick={() => onOpen(entry)} className="text-accent hover:underline focus-ring">{entry.error_code || entry.signature || entry.unit_id}</button></td>
                 <td className="max-w-72 px-3 py-2"><span className="block truncate" title={entry.next_action}>{entry.next_action}</span></td>
                 <td className="px-3 py-2">{entry.assignee || 'Unassigned'}</td>
-                <td className="px-3 py-2"><select value={entry.status} disabled={busy === entry.action_id} onChange={(event) => onStatusChange(entry, event.target.value)} aria-label={`Status for ${entry.error_code || entry.action_id}`} className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-ink focus-ring"><option value="open">Open</option><option value="in_progress">In progress</option><option value="blocked">Blocked</option><option value="resolved">Resolved</option></select></td>
+                <td className="px-3 py-2">{onStatusChange ? <select value={entry.status} disabled={busy === entry.action_id} onChange={(event) => onStatusChange(entry, event.target.value)} aria-label={`Status for ${entry.error_code || entry.action_id}`} className="rounded-md border border-border bg-surface px-2 py-1 text-xs text-ink focus-ring"><option value="open">Open</option><option value="in_progress">In progress</option><option value="blocked">Blocked</option><option value="resolved">Resolved</option></select> : <Badge tone="muted">{entry.status}</Badge>}</td>
                 <td className="px-3 py-2 text-xs text-muted">{new Date(entry.updated_at).toLocaleString()}</td>
               </tr>
             ))}</tbody>
@@ -736,14 +742,14 @@ function ScopeControls({ scope, options, activeCount, loading, onChange }) {
   const setSingle = (field, value) => onChange?.({ ...scope, [field]: value ? [value] : [] })
   const setTime = (field, value) => onChange?.({ ...scope, [field]: value })
   return (
-    <section className="mb-6 border-y border-border bg-surface/50 py-4" aria-labelledby="manager-scope-heading">
+    <section className="mb-6 border-y border-border bg-surface/50 py-4" aria-labelledby="stakeholder-scope-heading">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 id="manager-scope-heading" className="font-display text-sm font-bold text-ink">Analysis scope</h2>
+          <h2 id="stakeholder-scope-heading" className="font-display text-sm font-bold text-ink">Analysis scope</h2>
           <p className="text-xs text-muted">Metrics recalculate within the selected attempts.</p>
         </div>
         {activeCount > 0 && (
-          <Button variant="ghost" className="px-3 py-1.5" disabled={loading} onClick={() => onChange?.({ ...DEFAULT_MANAGER_SCOPE })}>
+          <Button variant="ghost" className="px-3 py-1.5" disabled={loading} onClick={() => onChange?.({ ...DEFAULT_STAKEHOLDER_SCOPE })}>
             Clear {activeCount} filter{activeCount === 1 ? '' : 's'}
           </Button>
         )}

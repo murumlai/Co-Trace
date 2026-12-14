@@ -1,4 +1,4 @@
-const TABS = new Set(['home', 'engineer', 'manager', 'knowledge', 'about'])
+const TABS = new Set(['home', 'engineer', 'stakeholders', 'knowledge', 'about'])
 const FILTERS = new Set(['all', 'fail', 'retry_pass', 'first_pass', 'unknown'])
 const SORTS = new Set([
   'latest_failure',
@@ -24,7 +24,7 @@ export const DEFAULT_ENGINEER_VIEW_STATE = Object.freeze({
   columns: ['product', 'failure', 'evidence', 'action'],
 })
 
-export const DEFAULT_MANAGER_SCOPE = Object.freeze({
+export const DEFAULT_STAKEHOLDER_SCOPE = Object.freeze({
   products: [],
   lots: [],
   stations: [],
@@ -64,7 +64,7 @@ function normalizeDrillDown(value) {
   }
 }
 
-function normalizeManagerScope(value) {
+function normalizeStakeholderScope(value) {
   const scope = value && typeof value === 'object' ? value : {}
   return {
     products: boundedList(scope.products, 50),
@@ -96,7 +96,7 @@ export function normalizeWorkspaceState(value = {}) {
         ? [...DEFAULT_ENGINEER_VIEW_STATE.columns]
         : boundedList(engineer.columns).filter((value) => ENGINEER_COLUMNS.has(value)),
     },
-    managerScope: normalizeManagerScope(value.managerScope),
+    stakeholderScope: normalizeStakeholderScope(value.stakeholderScope),
     drillDown: normalizeDrillDown(value.drillDown),
   }
 }
@@ -125,13 +125,13 @@ export function loadWorkspaceState(storage, username, search = '', { navigation 
       expanded: params.get('unit') || base.engineer?.expanded,
       activeSignature: params.get('family') || base.engineer?.activeSignature,
     },
-    managerScope: {
-      ...(base.managerScope || {}),
-      products: params.has('product') ? params.getAll('product') : base.managerScope?.products,
-      lots: params.has('scope_lot') ? params.getAll('scope_lot') : base.managerScope?.lots,
-      stations: params.has('scope_station') ? params.getAll('scope_station') : base.managerScope?.stations,
-      startTime: params.get('start') || base.managerScope?.startTime,
-      endTime: params.get('end') || base.managerScope?.endTime,
+    stakeholderScope: {
+      ...(base.stakeholderScope || {}),
+      products: params.has('product') ? params.getAll('product') : base.stakeholderScope?.products,
+      lots: params.has('scope_lot') ? params.getAll('scope_lot') : base.stakeholderScope?.lots,
+      stations: params.has('scope_station') ? params.getAll('scope_station') : base.stakeholderScope?.stations,
+      startTime: params.get('start') || base.stakeholderScope?.startTime,
+      endTime: params.get('end') || base.stakeholderScope?.endTime,
     },
     drillDown: params.has('attempt') || params.has('drill_signature') || params.has('station') || params.has('lot')
       ? {
@@ -176,11 +176,11 @@ export function workspaceSearch(value, currentSearch = '') {
   if (state.tab !== 'home') params.set('tab', state.tab)
   if (state.engineer.expanded) params.set('unit', state.engineer.expanded)
   if (state.engineer.activeSignature) params.set('family', state.engineer.activeSignature)
-  state.managerScope.products.forEach((value) => params.append('product', value))
-  state.managerScope.lots.forEach((value) => params.append('scope_lot', value))
-  state.managerScope.stations.forEach((value) => params.append('scope_station', value))
-  if (state.managerScope.startTime) params.set('start', state.managerScope.startTime)
-  if (state.managerScope.endTime) params.set('end', state.managerScope.endTime)
+  state.stakeholderScope.products.forEach((value) => params.append('product', value))
+  state.stakeholderScope.lots.forEach((value) => params.append('scope_lot', value))
+  state.stakeholderScope.stations.forEach((value) => params.append('scope_station', value))
+  if (state.stakeholderScope.startTime) params.set('start', state.stakeholderScope.startTime)
+  if (state.stakeholderScope.endTime) params.set('end', state.stakeholderScope.endTime)
   if (state.drillDown?.attempt_id) params.set('attempt', state.drillDown.attempt_id)
   if (state.drillDown?.signature) params.set('drill_signature', state.drillDown.signature)
   if (state.drillDown?.station_id) params.set('station', state.drillDown.station_id)

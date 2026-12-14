@@ -47,19 +47,19 @@ test('core workflow remains usable at 200 percent browser scale', async ({ page 
   await page.screenshot({ path: path.join(evidenceDirectory, 'zoom-200.png'), fullPage: true })
 })
 
-test('Manager print keeps report definitions and secondary content', async ({ page }, testInfo) => {
+test('Stakeholders print keeps report definitions and secondary content', async ({ page }, testInfo) => {
   await installApiFixture(page)
-  await page.goto('/?job=synthetic-job&tab=manager')
+  await page.goto('/?job=synthetic-job&tab=stakeholders')
   await expect(page.getByRole('heading', { name: 'Synthetic batch' })).toBeVisible()
   await page.emulateMedia({ media: 'print' })
   await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')))
 
   await expect(page.getByText('Measures describe the selected attempts', { exact: false })).toBeVisible()
   await expect(page.getByText('Qualified comparison', { exact: true })).toBeHidden()
-  await expect(page.locator('.manager-print-details').first().locator('p', { hasText: 'No earlier comparable batch' })).toBeVisible()
-  await page.screenshot({ path: path.join(evidenceDirectory, 'manager-print.png'), fullPage: true })
+  await expect(page.locator('.stakeholder-print-details').first().locator('p', { hasText: 'No earlier comparable batch' })).toBeVisible()
+  await page.screenshot({ path: path.join(evidenceDirectory, 'stakeholders-print.png'), fullPage: true })
   const pdf = await page.pdf({
-    path: path.join(evidenceDirectory, 'manager-report.pdf'),
+    path: path.join(evidenceDirectory, 'stakeholders-report.pdf'),
     format: 'A4',
     printBackground: true,
   })
@@ -68,11 +68,11 @@ test('Manager print keeps report definitions and secondary content', async ({ pa
 
 test('keyboard navigation exposes visible focus and disclosure state', async ({ page }) => {
   await installApiFixture(page)
-  await page.goto('/?job=synthetic-job&tab=manager')
-  const managerTab = page.getByRole('button', { name: 'Manager', exact: true })
-  await managerTab.focus()
-  await expect(managerTab).toBeFocused()
-  const focusStyle = await managerTab.evaluate((element) => getComputedStyle(element).boxShadow)
+  await page.goto('/?job=synthetic-job&tab=stakeholders')
+  const stakeholdersTab = page.getByRole('button', { name: 'Stakeholders', exact: true })
+  await stakeholdersTab.focus()
+  await expect(stakeholdersTab).toBeFocused()
+  const focusStyle = await stakeholdersTab.evaluate((element) => getComputedStyle(element).boxShadow)
   expect(focusStyle).not.toBe('none')
 
   const comparison = page.locator('summary').filter({ hasText: 'Qualified comparison' })

@@ -26,7 +26,7 @@ async function request(path, { method = 'GET', body, headers = {}, signal, authO
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
     if (!authOptional && (res.status === 401 || (res.status === 403 && detail.detail === 'Admin access required'))) {
-      window.dispatchEvent(new CustomEvent('cotrace:unauthorized', { detail: { startedAt: started } }))
+      window.dispatchEvent(new CustomEvent('cotrace:unauthorized', { detail: { startedAt: started, status: res.status } }))
     }
     log('warning', 'API request failed', { path, method, status: res.status, durationMs, detail: detail.detail })
     const error = new Error(detail.detail || `Request failed (${res.status})`)
@@ -45,6 +45,8 @@ async function request(path, { method = 'GET', body, headers = {}, signal, authO
 }
 
 export const api = {
+  loginUrl: (returnTo = '/') => appUrl(`/api/auth/login?return_to=${encodeURIComponent(returnTo)}`),
+  authConfig: () => request('/api/auth/config', { authOptional: true }),
   me: (options = {}) => request('/api/me', options),
   adminLogin: (payload) =>
     request('/api/auth/admin/login', { method: 'POST', body: payload, authOptional: true }),
@@ -75,7 +77,7 @@ export const api = {
     request(`/api/jobs/${jobId}/actions/${actionId}`, { method: 'PATCH', body: payload }),
   reanalyze: (jobId, unitId) =>
     request(`/api/jobs/${jobId}/units/${unitId}/reanalyze`, { method: 'POST' }),
-  manager: (jobId, scope = {}) => {
+  stakeholders: (jobId, scope = {}) => {
     const params = new URLSearchParams()
     ;(scope.products || []).forEach((value) => params.append('product', value))
     ;(scope.lots || []).forEach((value) => params.append('lot', value))
@@ -83,7 +85,7 @@ export const api = {
     if (scope.startTime) params.set('start_time', scope.startTime)
     if (scope.endTime) params.set('end_time', scope.endTime)
     const query = params.toString()
-    return request(`/api/jobs/${jobId}/manager${query ? `?${query}` : ''}`)
+    return request(`/api/jobs/${jobId}/stakeholders${query ? `?${query}` : ''}`)
   },
   comparison: (jobId, scope = {}) => {
     const params = new URLSearchParams()

@@ -145,17 +145,27 @@ def set_entry(
     log.info("Saved analysis cache entry %s.", write_key[:8])
 
 
-def delete_entry(cache_key: str, *, actor_id: str | None = None, actor_is_admin: bool = False) -> bool:
+def delete_entry(
+    cache_key: str,
+    *,
+    actor_id: str | None = None,
+    actor_is_admin: bool = False,
+    actor_is_curator: bool = False,
+) -> bool:
     with _lock:
         data = _load()
         entry = data["entries"].get(cache_key)
         if not entry:
             return False
-        allowed = actor_is_admin or (
-            actor_id
-            and entry.get("created_by") == actor_id
-            and not entry.get("protected")
-            and not entry.get("is_admin_saved")
+        allowed = (
+            actor_is_admin
+            or (actor_is_curator and not entry.get("is_admin_saved"))
+            or (
+                actor_id
+                and entry.get("created_by") == actor_id
+                and not entry.get("protected")
+                and not entry.get("is_admin_saved")
+            )
         )
         if allowed:
             del data["entries"][cache_key]
@@ -385,9 +395,21 @@ class DiskAnalysisCache:
         """Return all cache entries, most-recently-used first."""
         return list_entries(actor_is_admin=actor_is_admin)
 
-    def delete_entry(self, cache_key: str, *, actor_id: str | None = None, actor_is_admin: bool = False) -> bool:
-        """Delete a specific cache entry; return True if it existed."""
-        return delete_entry(cache_key, actor_id=actor_id, actor_is_admin=actor_is_admin)
+    def delete_entry(
+        self,
+        cache_key: str,
+        *,
+        actor_id: str | None = None,
+        actor_is_admin: bool = False,
+        actor_is_curator: bool = False,
+    ) -> bool:
+        """Delete a specific cache entry; return True if it existed and was authorized."""
+        return delete_entry(
+            cache_key,
+            actor_id=actor_id,
+            actor_is_admin=actor_is_admin,
+            actor_is_curator=actor_is_curator,
+        )
 
 
 # Module-level default instance used when no cache is explicitly injected.

@@ -6,14 +6,52 @@ import App from './App'
 import { saveWorkspaceState } from './workspaceState'
 
 const apiMocks = vi.hoisted(() => ({
-  me: vi.fn(), adminLogin: vi.fn(), logout: vi.fn(), jobs: vi.fn(),
+  loginUrl: vi.fn((r = '/') => `/api/auth/login?return_to=${encodeURIComponent(r)}`),
+  authConfig: vi.fn(),
+  me: vi.fn(),
+  adminLogin: vi.fn(),
+  logout: vi.fn(),
+  jobs: vi.fn(),
 }))
 
 vi.mock('./api', () => ({ api: apiMocks }))
 vi.mock('./logger', () => ({ log: vi.fn(), debugLog: vi.fn() }))
 
-const sharedUser = { workspace_id: 'shared-workspace', username: 'shared-workspace', is_admin: false }
-const adminUser = { ...sharedUser, username: 'admin', is_admin: true }
+const devUser = {
+  subject_id: 'shared-workspace',
+  workspace_id: 'shared-workspace',
+  login: 'shared-workspace',
+  username: 'shared-workspace',
+  roles: ['engineer', 'stakeholder', 'viewer'],
+  auth_method: 'dev_local',
+  is_admin: false,
+}
+const adminUser = {
+  ...devUser,
+  login: 'admin',
+  username: 'admin',
+  roles: ['admin', 'curator', 'stakeholder', 'engineer', 'viewer'],
+  auth_method: 'admin_shared',
+  is_admin: true,
+}
+const ssoViewer = {
+  subject_id: 'oid-viewer-1',
+  workspace_id: 'oid-viewer-1',
+  login: 'viewer1',
+  username: 'viewer1',
+  roles: ['viewer'],
+  auth_method: 'entra_oidc',
+  is_admin: false,
+}
+const ssoEngineer = {
+  subject_id: 'oid-eng-1',
+  workspace_id: 'oid-eng-1',
+  login: 'alice',
+  username: 'alice',
+  roles: ['engineer'],
+  auth_method: 'entra_oidc',
+  is_admin: false,
+}
 
 const deferred = () => {
   let resolve
@@ -22,7 +60,7 @@ const deferred = () => {
 }
 
 async function openAdmin() {
-  const button = screen.getByRole('button', { name: 'Admin', exact: true })
+  const button = await screen.findByRole('button', { name: 'Admin', exact: true })
   await waitFor(() => expect(button.disabled).toBe(false))
   fireEvent.click(button)
   expect(screen.getByRole('dialog', { name: 'Admin mode' })).toBeTruthy()
@@ -30,13 +68,15 @@ async function openAdmin() {
   fireEvent.click(screen.getByRole('button', { name: 'Enter Admin' }))
 }
 
-describe('Shared workspace shell', () => {
+describe('Authenticated RBAC workspace shell', () => {
   beforeEach(() => {
     localStorage.clear()
     sessionStorage.clear()
     window.history.replaceState(null, '', '/')
     vi.resetAllMocks()
-    apiMocks.me.mockResolvedValue(sharedUser)
+    apiMocks.loginUrl.mockImplementation((r = '/') => `/api/auth/login?return_to=${encodeURIComponent(r)}`)
+    apiMocks.authConfig.mockResolvedValue({ auth_mode: 'entra_oidc', sso_auto_redirect: false, sso_login_url: '/api/auth/login' })
+    apiMocks.me.mockResolvedValue(devUser)
     apiMocks.jobs.mockResolvedValue({ items: [], next_cursor: null })
     apiMocks.adminLogin.mockResolvedValue({ user: adminUser })
     apiMocks.logout.mockResolvedValue({ ok: true })
@@ -46,12 +86,72 @@ describe('Shared workspace shell', () => {
 
   afterEach(cleanup)
 
-  test('opens Home without waiting for a session or showing a login screen', () => {
-    apiMocks.me.mockReturnValue(new Promise(() => {}))
+  test('shows session check while /api/me is pending and renders SSO sign-in on 401 without anonymous fallback', async () => {
+    const pending = deferred()
+    apiMocks.me.mockReturnValueOnce(pending.promise)
     render(<App />)
-    expect(screen.getByRole('heading', { name: 'Upload test logs' })).toBeTruthy()
-    expect(screen.queryByText('Sign in with GitHub')).toBeNull()
-    expect(screen.queryByText('Checking session')).toBeNull()
+    expect(screen.getByText('Checking enterprise session…')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Upload test logs' })).toBeNull()
+
+    cleanup()
+    apiMocks.me.mockRejectedValueOnce(Object.assign(new Error('Authentication required'), { status: 401 }))
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Sign in to Co-Trace' })
+    expect(screen.getByRole('button', { name: 'Sign in with Enterprise SSO' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Upload test logs' })).toBeNull()
+  })
+
+  test('auto-redirects immediately to Enterprise SSO when sso_auto_redirect is true, with loop protection', async () => {
+    const replaceSpy = vi.fn()
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, pathname: '/engineer', search: '?job=j1', replace: replaceSpy, assign: vi.fn() },
+    })
+    try {
+      apiMocks.me.mockRejectedValue(Object.assign(new Error('Authentication required'), { status: 401 }))
+      apiMocks.authConfig.mockResolvedValue({ auth_mode: 'entra_oidc', sso_auto_redirect: true, sso_login_url: '/api/auth/login' })
+
+      render(<App />)
+      await waitFor(() => expect(replaceSpy).toHaveBeenCalledWith('/api/auth/login?return_to=%2Fengineer%3Fjob%3Dj1'))
+
+      // Second mount within cooldown must NOT loop-redirect; shows fallback sign-in screen instead.
+      cleanup()
+      replaceSpy.mockClear()
+      render(<App />)
+      await screen.findByRole('heading', { name: 'Sign in to Co-Trace' })
+      expect(replaceSpy).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
+    }
+  })
+
+  test('displays signed-in SSO user, role badges, and hides dev Admin button in Entra OIDC mode', async () => {
+    apiMocks.me.mockResolvedValue(ssoEngineer)
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Upload test logs' })
+    expect(screen.getByText('alice')).toBeTruthy()
+    expect(screen.getByText('engineer')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Admin', exact: true })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy()
+  })
+
+  test('viewer role disables upload controls and shows read-only notice on Home', async () => {
+    apiMocks.me.mockResolvedValue(ssoViewer)
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Upload test logs' })
+    expect(screen.getByText(/read-only access and cannot upload new batches/i)).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Select folder' }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Select files or .zip' }).disabled).toBe(true)
+  })
+
+  test('401 unauthorized event during an SSO session transitions to Session expired screen', async () => {
+    apiMocks.me.mockResolvedValue(ssoEngineer)
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Upload test logs' })
+    act(() => window.dispatchEvent(new CustomEvent('cotrace:unauthorized', { detail: { status: 401 } })))
+    await screen.findByRole('heading', { name: 'Session expired' })
+    expect(screen.getByRole('button', { name: 'Sign in with Enterprise SSO' })).toBeTruthy()
   })
 
   test('a bare URL opens Home instead of the previous saved tab', async () => {
@@ -86,7 +186,7 @@ describe('Shared workspace shell', () => {
     expect(screen.getAllByText('New batch')).toHaveLength(2)
   })
 
-  test('Admin entry and exit retain navigation and never persist the password', async () => {
+  test('Admin entry and exit in dev_local retain navigation and never persist the password', async () => {
     render(<App />)
     await waitFor(() => expect(apiMocks.jobs).toHaveBeenCalled())
     fireEvent.click(screen.getByRole('button', { name: 'About', exact: true }))
@@ -99,7 +199,6 @@ describe('Shared workspace shell', () => {
     expect(screen.getByRole('button', { name: 'About', exact: true }).getAttribute('aria-current')).toBe('page')
     expect(apiMocks.adminLogin).toHaveBeenCalledWith({ username: 'admin', password: 'test-password' })
     expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain('test-password')
-    expect(apiMocks.jobs).toHaveBeenCalledTimes(1)
   })
 
   test('failed Admin credentials leave regular mode and clear the password', async () => {
@@ -122,15 +221,14 @@ describe('Shared workspace shell', () => {
     expect(screen.getByRole('button', { name: 'Exit Admin' })).toBeTruthy()
   })
 
-  test('expired Admin privileges leave the shared tab available', async () => {
+  test('expired Admin privileges (403) in dev_local leave the tab available', async () => {
     apiMocks.me.mockResolvedValue(adminUser)
     render(<App />)
     await screen.findByRole('button', { name: 'Exit Admin' })
     fireEvent.click(screen.getByRole('button', { name: 'About', exact: true }))
-    act(() => window.dispatchEvent(new Event('cotrace:unauthorized')))
+    act(() => window.dispatchEvent(new CustomEvent('cotrace:unauthorized', { detail: { status: 403 } })))
     expect(screen.getByRole('button', { name: 'Admin', exact: true })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'About', exact: true }).getAttribute('aria-current')).toBe('page')
-    expect(screen.queryByText('Sign in with GitHub')).toBeNull()
     expect(screen.getByText(/Admin access is no longer available/)).toBeTruthy()
   })
 
@@ -140,7 +238,7 @@ describe('Shared workspace shell', () => {
     await screen.findByRole('button', { name: 'Exit Admin' })
 
     act(() => window.dispatchEvent(new CustomEvent('cotrace:unauthorized', {
-      detail: { startedAt: 0 },
+      detail: { startedAt: 0, status: 403 },
     })))
 
     expect(screen.getByRole('button', { name: 'Exit Admin' })).toBeTruthy()

@@ -1,6 +1,10 @@
 const sharedUser = {
+  subject_id: 'shared-workspace',
   workspace_id: 'shared-workspace',
+  login: 'shared-workspace',
   username: 'shared-workspace',
+  roles: ['engineer', 'stakeholder', 'viewer'],
+  auth_method: 'dev_local',
   is_admin: false,
 }
 
@@ -13,7 +17,7 @@ const completedJob = {
   unit_count: 0,
 }
 
-export const managerView = {
+export const stakeholderView = {
   batch: {
     display_name: completedJob.display_name,
     product_codes: [],
@@ -50,8 +54,18 @@ export const managerView = {
 }
 
 const defaultResponses = new Map([
+  ['GET /api/auth/config', { auth_mode: 'dev_local', sso_auto_redirect: false, sso_login_url: null }],
   ['GET /api/me', sharedUser],
-  ['POST /api/auth/admin/login', { user: { ...sharedUser, username: 'admin', is_admin: true } }],
+  ['POST /api/auth/admin/login', {
+    user: {
+      ...sharedUser,
+      login: 'admin',
+      username: 'admin',
+      roles: ['admin', 'curator', 'stakeholder', 'engineer', 'viewer'],
+      auth_method: 'admin_shared',
+      is_admin: true,
+    },
+  }],
   ['POST /api/logout', { ok: true }],
   ['POST /api/logs/frontend', { ok: true }],
   ['GET /api/jobs', { items: [completedJob], next_cursor: null }],
@@ -66,7 +80,7 @@ const defaultResponses = new Map([
   ['GET /api/jobs/synthetic-job/clusters', { clusters: [] }],
   ['GET /api/jobs/synthetic-job/feedback', { entries: [] }],
   ['GET /api/jobs/synthetic-job/actions', { entries: [] }],
-  ['GET /api/jobs/synthetic-job/manager', managerView],
+  ['GET /api/jobs/synthetic-job/stakeholders', stakeholderView],
   ['GET /api/jobs/synthetic-job/comparison', {
     available: false,
     reason: 'No earlier comparable batch',
